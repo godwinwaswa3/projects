@@ -46,6 +46,17 @@ CREATE TABLE credit_ledger (
   FOREIGN KEY (player_id) REFERENCES players(id)
 );
 
+CREATE TABLE game_sessions (
+  id            CHAR(36) PRIMARY KEY,
+  player_id     CHAR(36) NOT NULL,
+  final_score   INT NOT NULL DEFAULT 0,
+  reward_claimed TINYINT(1) NOT NULL DEFAULT 0,
+  started_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  completed_at  TIMESTAMP NULL,
+  FOREIGN KEY (player_id) REFERENCES players(id),
+  INDEX idx_player_sessions (player_id)
+);
+
 -- Example codes (remove or change in production)
 INSERT INTO codes (code, amount, max_uses) VALUES
 ('SMALL-1234', 1, 1),

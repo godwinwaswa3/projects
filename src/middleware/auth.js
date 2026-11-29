@@ -1,4 +1,3 @@
-
 const { v4: uuidv4 } = require('uuid');
 const pool = require('../db');
 
@@ -23,53 +22,30 @@ async function auth(req, res, next) {
       playerId = uuidv4();
     }
 
-    connection = await pool.getConnection();
-    await connection.beginTransaction();
+    const userId = playerId;
+    const anonymousEmail = `${userId}@anonymous.local`;
+    const passwordHash = uuidv4();
 
-    // Check whether this player already exists.
-    const [players] = await connection.execute(
-      'SELECT id, user_id FROM players WHERE id = ?',
-      [playerId]
+    connection = await pool.getConnection();
+
+    // Ensure anonymous user exists without a read-before-insert transaction.
+    await connection.execute(
+      'INSERT IGNORE INTO users (id, email, password_hash) VALUES (?, ?, ?)',
+      [userId, anonymousEmail, passwordHash]
     );
 
-    if (players.length === 0) {
-      // For anonymous users, use the same UUID as the user ID.
-      const userId = playerId;
-
-      // Ensure a matching user exists first.
-      const [users] = await connection.execute(
-        'SELECT id FROM users WHERE id = ?',
-        [userId]
-      );
-
-if (users.length === 0) {
-  const anonymousEmail = `${userId}@anonymous.local`;
-  const passwordHash = uuidv4();
-
-  await connection.execute(
-    'INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)',
-    [userId, anonymousEmail, passwordHash]
-  );
-}
-      // Create player linked to the user.
-      await connection.execute(
-        'INSERT INTO players (id, user_id, credits) VALUES (?, ?, 0)',
-        [playerId, userId]
-      );
-    }
-
-    await connection.commit();
+    // Ensure player exists without resetting existing credits.
+    await connection.execute(
+      'INSERT IGNORE INTO players (id, user_id, credits) VALUES (?, ?, 0)',
+      [playerId, userId]
+    );
 
     req.playerId = playerId;
 
     res.setHeader('X-Player-Id', playerId);
 
-    next();
+    return next();
   } catch (err) {
-    if (connection) {
-      await connection.rollback();
-    }
-
     console.error('auth middleware error:', err);
 
     return res.status(500).json({
