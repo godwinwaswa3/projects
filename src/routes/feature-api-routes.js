@@ -3,6 +3,7 @@ const express = require('express');
 const pool = require('../db');
 
 const router = express.Router();
+const { processCollatzPeriods, PERIOD_SECONDS } = require('../services/collatz-engine');
 
 // ============================================================
 // PLAYER HELPERS
@@ -372,6 +373,55 @@ function sessionBalance(session, elapsedSeconds) {
     );
 }
 
+
+// ============================================================
+// COLLatz BALANCE RESOLVER
+// ============================================================
+
+async function resolveEconomyBalance(session, elapsedSeconds) {
+    if (session.interest_mode !== 'collatz') {
+        return sessionBalance(session, elapsedSeconds);
+    }
+
+    if (session.final_balance !== null) {
+        return Number(session.final_balance);
+    }
+
+    const connection = await pool.getConnection();
+
+    try {
+        await connection.beginTransaction();
+
+        const [rows] = await connection.execute(
+            `SELECT *
+               FROM economy_sessions
+              WHERE id = ?
+              FOR UPDATE`,
+            [session.id]
+        );
+
+        if (!rows.length) {
+            throw new Error('Economy session not found');
+        }
+
+        const lockedSession = rows[0];
+
+        const result = await processCollatzPeriods(
+            connection,
+            lockedSession,
+            elapsedSeconds
+        );
+
+        await connection.commit();
+        return result.balance;
+    } catch (error) {
+        await connection.rollback();
+        throw error;
+    } finally {
+        connection.release();
+    }
+}
+
 // ============================================================
 // GET ECONOMY CONFIGURATION
 // ============================================================
@@ -544,7 +594,7 @@ router.post('/economy/start', async (req, res) => {
             ? 0
             : await getElapsedSeconds(session);
 
-        const balance = sessionBalance(
+        const balance = await resolveEconomyBalance(
             session,
             elapsedSeconds
         );
@@ -622,6 +672,8 @@ router.post('/economy/current', async (req, res) => {
                 success: true,
                 playerId,
                 sessionId: Number(session.id),
+                interestMode: session.interest_mode || 'fixed',
+                collatzCurrentRate: Number(session.collatz_current_rate || 0),
                 status: 'settled',
                 ...sessionTimes(session),
                 elapsedSeconds: Number(session.duration_seconds),
@@ -643,12 +695,14 @@ router.post('/economy/current', async (req, res) => {
         }
 
         const elapsedSeconds = await getElapsedSeconds(session);
-        const balance = sessionBalance(session, elapsedSeconds);
+        const balance = await resolveEconomyBalance(session, elapsedSeconds);
 
         return res.json({
             success: true,
             playerId,
             sessionId: Number(session.id),
+                interestMode: session.interest_mode || 'fixed',
+                collatzCurrentRate: Number(session.collatz_current_rate || 0),
             status: session.status,
             ...sessionTimes(session),
             elapsedSeconds,
@@ -698,7 +752,7 @@ router.post('/economy/resume', async (req, res) => {
             ? Number(session.duration_seconds)
             : await getElapsedSeconds(session);
 
-        const balance = sessionBalance(
+        const balance = await resolveEconomyBalance(
             session,
             elapsedSeconds
         );
@@ -823,16 +877,13 @@ router.post('/economy/snapshot', async (req, res) => {
         }
 
         const elapsedSeconds = await getElapsedSeconds(session);
-        const interval = Number(session.plot_interval_seconds);
+        const plotTime = session.interest_mode === 'collatz'
+            ? Math.floor(elapsedSeconds / PERIOD_SECONDS) * PERIOD_SECONDS
+            : Math.floor(elapsedSeconds / Number(session.plot_interval_seconds))
+                * Number(session.plot_interval_seconds);
 
-        const plotTime = Math.floor(
-            elapsedSeconds / interval
-        ) * interval;
-
-        const amount = calculateBalance(
-            session.base_balance,
-            session.interest_rate,
-            session.compound_seconds,
+        const amount = await resolveEconomyBalance(
+            session,
             plotTime
         );
 
@@ -1013,12 +1064,18 @@ router.post('/economy/settle', async (req, res) => {
                 Math.max(0, Number(session.elapsed))
             );
 
-        const finalBalance = calculateBalance(
-            session.base_balance,
-            session.interest_rate,
-            session.compound_seconds,
-            elapsedSeconds
-        );
+        const finalBalance = session.interest_mode === 'collatz'
+            ? (await processCollatzPeriods(
+                connection,
+                session,
+                elapsedSeconds
+            )).balance
+            : calculateBalance(
+                session.base_balance,
+                session.interest_rate,
+                session.compound_seconds,
+                elapsedSeconds
+            );
 
         await connection.execute(
             `INSERT INTO economy_snapshots (
@@ -1119,5 +1176,92 @@ router.post('/economy/settle', async (req, res) => {
 // ============================================================
 // EXPORT ROUTER
 // ============================================================
+
+
+// ============================================================
+// COLLatz RATE STATE / HISTORY
+// ============================================================
+
+router.post('/economy/collatz/state', async (req, res) => {
+    try {
+        const playerId = requirePlayerId(req, res);
+        if (!playerId) return;
+
+        const sessionId = Number(req.body?.sessionId);
+
+        if (!Number.isInteger(sessionId) || sessionId <= 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'Valid sessionId required'
+            });
+        }
+
+        let session = await getSession(sessionId, playerId);
+
+        if (!session) {
+            return res.status(404).json({
+                success: false,
+                message: 'Session not found'
+            });
+        }
+
+        session = await finalizeSessionIfExpired(sessionId, playerId);
+
+        if (!session) {
+            return res.status(404).json({
+                success: false,
+                message: 'Session not found'
+            });
+        }
+
+        if (session.interest_mode !== 'collatz') {
+            return res.status(409).json({
+                success: false,
+                message: 'This session is not using Collatz interest'
+            });
+        }
+
+        const elapsedSeconds = session.status === 'settled'
+            ? Number(session.duration_seconds)
+            : await getElapsedSeconds(session);
+
+        const balance = await resolveEconomyBalance(
+            session,
+            elapsedSeconds
+        );
+
+        const [periods] = await pool.execute(
+            `SELECT period_index, seed, collatz_steps,
+                    rate_percent, balance_before, balance_after,
+                    created_at
+               FROM economy_rate_periods
+              WHERE session_id = ?
+              ORDER BY period_index ASC`,
+            [sessionId]
+        );
+
+        return res.json({
+            success: true,
+            sessionId,
+            status: session.status,
+            elapsedSeconds,
+            balance,
+            currentRate: periods.length
+                ? Number(periods[periods.length - 1].rate_percent)
+                : Number(session.collatz_current_rate ?? 6.25),
+            periods: periods.map(row => ({
+                periodIndex: Number(row.period_index),
+                seed: Number(row.seed),
+                steps: Number(row.collatz_steps),
+                ratePercent: Number(row.rate_percent),
+                balanceBefore: Number(row.balance_before),
+                balanceAfter: Number(row.balance_after),
+                createdAt: row.created_at
+            }))
+        });
+    } catch (error) {
+        return sendError(res, error, 'Collatz state error');
+    }
+});
 
 module.exports = router;

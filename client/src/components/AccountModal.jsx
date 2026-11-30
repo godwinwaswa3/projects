@@ -1,5 +1,5 @@
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   signin,
   signup,
@@ -19,6 +19,16 @@ export default function AccountModal({
   const [password, setPassword] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!error) return
+
+    const timeout = setTimeout(() => {
+      setError('')
+    }, 5000)
+
+    return () => clearTimeout(timeout)
+  }, [error])
 
   async function handleSubmit(event) {
     event.preventDefault()

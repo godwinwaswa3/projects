@@ -145,6 +145,17 @@ export function signout() {
   })
 }
 
+// FINANCIAL WALLET
+
+export function getWallet() {
+  return apiRequest('/api/wallet')
+}
+
+export function getWalletTransactions(limit = 50) {
+  const params = new URLSearchParams({ limit: String(limit) })
+  return apiRequest(`/api/wallet/transactions?${params.toString()}`)
+}
+
 // PEANUT CREDITS
 
 export function getCredits() {
@@ -171,9 +182,10 @@ export function claimMilestone(value) {
   })
 }
 
-export function startGameSession() {
+export function startGameSession(initialAmount) {
   return apiRequest('/api/credits/game/start', {
-    method: 'POST'
+    method: 'POST',
+    body: JSON.stringify({ initialAmount })
   })
 }
 
@@ -270,4 +282,49 @@ export function settleEconomy(sessionId) {
     method: 'POST',
     body: JSON.stringify({ sessionId })
   })
+}
+
+
+
+// ADMIN GAME EXPLORER
+
+export function getAdminGameExplorerOverview() {
+  return apiRequest('/api/game-explorer/admin/overview')
+}
+
+export function getAdminGameExplorerHistory(page = 1, limit = 10, search = '') {
+  const params = new URLSearchParams({ page, limit })
+  if (search) params.set('search', search)
+
+  return apiRequest(`/api/game-explorer/admin/history?${params.toString()}`)
+}
+
+export function getAdminGameExplorerSession(sessionId) {
+  return apiRequest(
+    `/api/game-explorer/admin/session/${encodeURIComponent(sessionId)}`
+  )
+}
+
+// GAME EXPLORER
+
+export function getGameExplorerOverview() {
+  return apiRequest('/api/game-explorer/overview')
+}
+
+export function getGameExplorerHistory(page = 1, limit = 20) {
+  const params = new URLSearchParams({ page, limit })
+  return apiRequest(`/api/game-explorer/history?${params.toString()}`)
+}
+
+export function getGameExplorerSession(sessionId) {
+  return apiRequest(
+    `/api/game-explorer/session/${encodeURIComponent(sessionId)}`
+  )
+}
+
+export function getCollatzRateState(sessionId) {
+  return apiRequest('/api/features/economy/collatz/state', {
+    method: 'POST',
+    body: JSON.stringify({ sessionId })
+  });
 }

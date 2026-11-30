@@ -1,0 +1,275 @@
+import { useEffect, useRef, useState } from 'react'
+import './CollatzRateVisualizer.css'
+
+const BIG_BASE = 10n ** 30n
+const MAX_SEED = 100000
+const INTERVAL = 5000
+
+const collatzStep = n =>
+  n % 2n === 0n ? n / 2n : 3n * n + 1n
+
+function collatzSteps(seed) {
+  let n = BigInt(seed)
+  let steps = 0
+
+  while (n !== 1n) {
+    n = collatzStep(n)
+    steps++
+  }
+
+  return steps
+}
+
+function targetFromSeed(seed, min, max) {
+  const steps = collatzSteps(seed)
+  let big = BIG_BASE + BigInt(seed)
+
+  for (let i = 0; i < steps; i++) {
+    big = collatzStep(big)
+
+    if (big > BIG_BASE * 1000n) {
+      big %= BIG_BASE
+    }
+  }
+
+  const t = Number(big % 10000n) / 10000
+
+  return {
+    steps,
+    target: min + t * (max - min)
+  }
+}
+
+function CollatzRateVisualizer() {
+  const [min, setMin] = useState(0.5)
+  const [max, setMax] = useState(12)
+  const [smooth, setSmooth] = useState(0.3)
+
+  const [rate, setRate] = useState(null)
+  const [seed, setSeed] = useState(null)
+  const [steps, setSteps] = useState(null)
+  const [history, setHistory] = useState([])
+  const [tickKey, setTickKey] = useState(0)
+
+  const settingsRef = useRef({ min, max, smooth })
+  const currentRef = useRef(null)
+
+  useEffect(() => {
+    settingsRef.current = { min, max, smooth }
+  }, [min, max, smooth])
+
+  useEffect(() => {
+    const tick = () => {
+      let {
+        min: lower,
+        max: upper,
+        smooth: k
+      } = settingsRef.current
+
+      if (upper <= lower) upper = lower + 0.1
+
+      k = Math.min(10, Math.max(0, Number(k) || 0))
+
+      if (currentRef.current === null) {
+        currentRef.current = (lower + upper) / 2
+      }
+
+      const nextSeed = 2 + Math.floor(Math.random() * MAX_SEED)
+      const result = targetFromSeed(nextSeed, lower, upper)
+
+      currentRef.current = Math.min(
+        upper,
+        Math.max(
+          lower,
+          currentRef.current * (1 - k) + result.target * k
+        )
+      )
+
+      const nextRate = currentRef.current
+
+      setRate(nextRate)
+      setSeed(nextSeed)
+      setSteps(result.steps)
+      setHistory(previous => [...previous, nextRate].slice(-40))
+      setTickKey(previous => previous + 1)
+    }
+
+    tick()
+
+    const interval = setInterval(tick, INTERVAL)
+
+    return () => clearInterval(interval)
+  }, [])
+
+  const chartPoints = history.map((value, index) => {
+    const x = history.length <= 1
+      ? 50
+      : 10 + (index / (history.length - 1)) * 980
+
+    const range = max - min || 1
+    const normalized = (value - min) / range
+    const y = 190 - Math.max(0, Math.min(1, normalized)) * 170
+
+    return `${x},${y}`
+  }).join(' ')
+
+  return (
+    <section className="collatz-visualizer">
+      <div className="collatz-heading">
+        <div>
+          <span className="collatz-eyebrow">RATE SIMULATION</span>
+          <h3>Collatz Interest Rate</h3>
+          <p>Variable rate generated from Collatz sequences</p>
+        </div>
+
+        <span className="collatz-live">
+          <span />
+          LIVE
+        </span>
+      </div>
+
+      <div className="collatz-rate-display">
+        <span className="collatz-label">CURRENT SIMULATED RATE</span>
+        <strong>
+          {rate === null ? '--' : `${rate.toFixed(3)}%`}
+        </strong>
+        <div className="collatz-progress-track">
+          <div
+            key={tickKey}
+            className="collatz-progress-fill"
+          />
+        </div>
+        <span className="collatz-update-label">
+          Updating every 5 seconds
+        </span>
+      </div>
+
+      <div className="collatz-stats">
+        <div>
+          <span>RANDOM SEED</span>
+          <strong>{seed === null ? '--' : seed.toLocaleString()}</strong>
+        </div>
+
+        <div>
+          <span>COLLATZ STEPS</span>
+          <strong>{steps === null ? '--' : steps}</strong>
+        </div>
+
+        <div>
+          <span>RATE RANGE</span>
+          <strong>{min.toFixed(2)}–{max.toFixed(2)}%</strong>
+        </div>
+      </div>
+
+      <div className="collatz-chart-section">
+        <div className="collatz-chart-heading">
+          <span>RATE HISTORY</span>
+          <span>{history.length} / 40 readings</span>
+        </div>
+
+        <div className="collatz-chart">
+          <svg
+            viewBox="0 0 1000 210"
+            preserveAspectRatio="none"
+            role="img"
+            aria-label="Chart showing the history of simulated interest rates"
+          >
+            {[20, 75, 130, 190].map(y => (
+              <line
+                key={y}
+                x1="0"
+                y1={y}
+                x2="1000"
+                y2={y}
+                className="collatz-grid-line"
+              />
+            ))}
+
+            {history.length > 0 && (
+              <>
+                <polyline
+                  points={chartPoints}
+                  className="collatz-chart-line"
+                />
+                {history.map((value, index) => {
+                  const x = history.length <= 1
+                    ? 50
+                    : 10 + (index / (history.length - 1)) * 980
+
+                  const normalized = (value - min) / (max - min || 1)
+                  const y = 190 - Math.max(0, Math.min(1, normalized)) * 170
+
+                  return (
+                    <circle
+                      key={`${index}-${value}`}
+                      cx={x}
+                      cy={y}
+                      r="4"
+                      className="collatz-chart-point"
+                    />
+                  )
+                })}
+              </>
+            )}
+          </svg>
+        </div>
+      </div>
+
+      <div className="collatz-controls">
+        <label>
+          <span>Minimum rate (%)</span>
+          <input
+            type="number"
+            min="0"
+            step="0.1"
+            value={min}
+            onChange={event => {
+              const value = Number(event.target.value)
+              if (Number.isFinite(value)) setMin(value)
+            }}
+          />
+        </label>
+
+        <label>
+          <span>Maximum rate (%)</span>
+          <input
+            type="number"
+            min="0"
+            step="0.1"
+            value={max}
+            onChange={event => {
+              const value = Number(event.target.value)
+              if (Number.isFinite(value) && value > min) setMax(value)
+            }}
+          />
+        </label>
+
+        <label>
+          <span>Smoothing factor</span>
+          <input
+            type="number"
+            min="0"
+            max="10"
+            step="any"
+            value={smooth}
+            onChange={event => {
+              const value = event.target.value
+              if (value === '') {
+                setSmooth('')
+              } else if (Number.isFinite(Number(value))) {
+                setSmooth(Number(value))
+              }
+            }}
+          />
+        </label>
+      </div>
+
+      <p className="collatz-note">
+        This is a standalone rate simulation. It does not currently
+        modify your Economy session balance or financial calculations.
+      </p>
+    </section>
+  )
+}
+
+export default CollatzRateVisualizer

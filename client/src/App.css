@@ -1038,3 +1038,517 @@ footer {
     opacity: 1;
   }
 }
+/* Application route navigation */
+.route-nav {
+  display: flex;
+  gap: 8px;
+  padding: 12px 0 18px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.route-nav button {
+  flex: 0 0 auto;
+  padding: 10px 15px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.2s ease, border-color 0.2s ease;
+}
+
+.route-nav button:hover,
+.route-nav button.route-nav-active {
+  background: rgba(59, 130, 246, 0.14);
+  border-color: rgba(59, 130, 246, 0.65);
+}
+
+.route-heading {
+  margin: 12px 0 24px;
+}
+
+.route-heading h2 {
+  margin: 6px 0 0;
+  font-size: clamp(24px, 4vw, 34px);
+}
+
+.route-message {
+  margin: 18px 0;
+  padding: 24px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.route-message h3 {
+  margin-top: 0;
+}
+
+.route-message p {
+  line-height: 1.6;
+}
+
+@media (max-width: 600px) {
+  .route-nav {
+    margin-right: -4px;
+    padding-bottom: 14px;
+  }
+
+  .route-nav button {
+    padding: 9px 12px;
+    font-size: 12px;
+  }
+
+  .route-heading {
+    margin-bottom: 18px;
+  }
+
+  .route-message {
+    padding: 18px;
+  }
+}
+
+/* ============================================================
+   PLAY ROUTE — ENHANCED GAME STATS
+============================================================ */
+
+.play-stats {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0 0 20px;
+}
+
+.play-stats .stat-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 105px;
+  box-sizing: border-box;
+  padding: 18px;
+  border: 1px solid rgba(232, 189, 98, 0.16);
+  border-radius: 16px;
+  background: linear-gradient(
+    145deg,
+    #22252d,
+    #17191f
+  );
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.025);
+  transition: border-color .2s, transform .2s;
+}
+
+.play-stats .stat-card:hover {
+  border-color: rgba(232, 189, 98, 0.4);
+  transform: translateY(-2px);
+}
+
+.play-stats .stat-card > span {
+  min-height: unset;
+  margin-bottom: 10px;
+  color: #a5abb7;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1.2px;
+  line-height: 1.4;
+}
+
+.play-stats .stat-card strong {
+  color: #e8bd62;
+  font-size: clamp(24px, 5vw, 32px);
+  line-height: 1.1;
+  letter-spacing: -0.7px;
+}
+
+.play-stats .credits-stat {
+  border-color: rgba(232, 189, 98, 0.28);
+  background: linear-gradient(
+    145deg,
+    rgba(232, 189, 98, 0.10),
+    #191c22
+  );
+}
+
+.play-stats .credits-stat strong {
+  color: #f1cb76;
+}
+
+.play-stats .credits-refresh {
+  align-self: flex-start;
+  margin-top: 12px;
+  padding: 7px 12px;
+  border: 1px solid rgba(232, 189, 98, 0.3);
+  border-radius: 8px;
+  background: rgba(232, 189, 98, 0.06);
+  font-weight: 700;
+  transition: background .2s;
+}
+
+.play-stats .credits-refresh:hover {
+  background: rgba(232, 189, 98, 0.15);
+}
+
+@media (max-width: 700px) {
+  .play-stats {
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+
+  .play-stats .stat-card {
+    min-height: 95px;
+    padding: 15px;
+    border-radius: 13px;
+  }
+
+  .play-stats .stat-card > span {
+    font-size: 9px;
+    letter-spacing: .9px;
+  }
+
+  .play-stats .stat-card strong {
+    font-size: 25px;
+  }
+}
+
+@media (max-width: 390px) {
+  .play-stats {
+    gap: 8px;
+  }
+
+  .play-stats .stat-card {
+    min-height: 88px;
+    padding: 12px;
+  }
+
+  .play-stats .stat-card > span {
+    font-size: 8px;
+    letter-spacing: .6px;
+  }
+
+  .play-stats .stat-card strong {
+    font-size: 22px;
+  }
+
+  .play-stats .credits-refresh {
+    padding: 6px 9px;
+    font-size: 10px;
+  }
+}
+
+/* PLAY STATS — SINGLE ROW 1x4 */
+.play-stats {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.play-stats .stat-card {
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  gap: 5px;
+  height: 54px;
+  padding: 6px 4px;
+}
+
+.play-stats .stat-card > span {
+  font-size: 8px;
+  text-align: center;
+}
+
+.play-stats .stat-card strong {
+  font-size: 16px;
+}
+
+.play-stats .credits-stat {
+  position: relative;
+}
+
+.play-stats .credits-refresh {
+  margin: 0;
+  padding: 2px 5px;
+  font-size: 8px;
+}
+
+@media (max-width: 700px) {
+  .play-stats {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 5px;
+  }
+
+  .play-stats .stat-card {
+    height: 48px;
+    padding: 5px 2px;
+  }
+
+  .play-stats .stat-card > span {
+    font-size: 7px;
+    letter-spacing: .2px;
+  }
+
+  .play-stats .stat-card strong {
+    font-size: 14px;
+  }
+}
+
+@media (max-width: 390px) {
+  .play-stats {
+    gap: 4px;
+  }
+
+  .play-stats .stat-card {
+    height: 44px;
+    padding: 4px 1px;
+  }
+
+  .play-stats .stat-card > span {
+    font-size: 6px;
+  }
+
+  .play-stats .stat-card strong {
+    font-size: 12px;
+  }
+}
+
+/* PLAY STATS — FLAT RECTANGULAR BUTTONS */
+.play-stats .stat-card {
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  height: 40px;
+  min-height: 40px;
+  padding: 5px 8px;
+  gap: 4px;
+  border-radius: 8px;
+}
+
+.play-stats .stat-card > span {
+  text-align: left;
+  font-size: 7px;
+}
+
+.play-stats .stat-card strong {
+  font-size: 13px;
+}
+
+.play-stats .credits-refresh {
+  padding: 2px 4px;
+  font-size: 7px;
+}
+
+@media (max-width: 700px) {
+  .play-stats .stat-card {
+    height: 36px;
+    min-height: 36px;
+    padding: 4px 5px;
+  }
+
+  .play-stats .stat-card > span {
+    font-size: 6px;
+  }
+
+  .play-stats .stat-card strong {
+    font-size: 11px;
+  }
+}
+
+/* PLAY STATS — LABEL ABOVE, VALUE INSIDE RECTANGULAR BUTTON */
+.play-stats .stat-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 5px;
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.play-stats .stat-card:hover {
+  transform: none;
+  border: none;
+  background: transparent;
+}
+
+.play-stats .stat-card > span {
+  display: block;
+  text-align: center;
+  margin: 0;
+  min-height: 0;
+  font-size: 8px;
+  color: #a5abb7;
+  letter-spacing: .4px;
+}
+
+.play-stats .stat-card strong {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 8px 4px;
+  border: 1px solid rgba(232, 189, 98, 0.22);
+  border-radius: 8px;
+  background: linear-gradient(135deg, #22252d, #191c22);
+  text-align: center;
+  font-size: 14px;
+  line-height: 1;
+  color: #e8bd62;
+}
+
+.play-stats .credits-stat {
+  border: none;
+  background: transparent;
+}
+
+.play-stats .credits-stat strong {
+  border-color: rgba(232, 189, 98, 0.35);
+  background: rgba(232, 189, 98, 0.07);
+}
+
+.play-stats .credits-refresh {
+  align-self: center;
+  margin: 2px 0 0;
+}
+
+@media (max-width: 700px) {
+  .play-stats .stat-card {
+    height: auto;
+    min-height: 0;
+    padding: 0;
+  }
+
+  .play-stats .stat-card > span {
+    font-size: 7px;
+  }
+
+  .play-stats .stat-card strong {
+    font-size: 12px;
+    padding: 7px 3px;
+  }
+}
+
+/* PLAY PEANUT CREDITS — CLICKABLE BALANCE BUTTON */
+.play-stats .credits-value-button {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 4px;
+  border: 1px solid rgba(232, 189, 98, 0.4);
+  border-radius: 8px;
+  background: rgba(232, 189, 98, 0.09);
+  color: #f1cb76;
+  cursor: pointer;
+}
+
+.play-stats .credits-value-button strong {
+  width: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+}
+
+.play-stats .credits-refresh-icon {
+  font-size: 16px;
+  line-height: 1;
+  color: #e8bd62;
+}
+
+.play-stats .credits-value-button:hover:not(:disabled) {
+  background: rgba(232, 189, 98, 0.19);
+  border-color: #e8bd62;
+}
+
+.play-stats .credits-value-button:disabled {
+  opacity: .65;
+  cursor: wait;
+}
+
+/* Keep Peanut Credits label identical to neighbouring labels */
+.play-stats .credits-stat > span:first-child {
+  font-size: 7px;
+  font-weight: 700;
+  letter-spacing: .4px;
+  line-height: 1.2;
+  text-align: center;
+  margin: 0;
+}
+
+/* PLAY PEANUT CREDITS — BLUE BALANCE BUTTON */
+.play-stats .credits-value-button {
+  background: #1769c2;
+  border: 1px solid #3185e8;
+  color: #ffffff;
+}
+
+.play-stats .credits-value-button strong {
+  color: #ffffff;
+}
+
+.play-stats .credits-value-button:hover:not(:disabled) {
+  background: #247bd8;
+  border-color: #58a0f0;
+}
+
+.play-stats .credits-value-button:disabled {
+  background: #174f8d;
+  opacity: .7;
+}
+
+
+/* Investment popup follows the native Drissnow account modal. */
+.investment-modal {
+  max-height: 90vh;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+.investment-modal .eyebrow {
+  display: inline-block;
+  color: #e8bd62;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1.4px;
+}
+
+.investment-wallet-balance {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 22px 0;
+  padding: 16px;
+  border: 1px solid rgba(232, 189, 98, 0.22);
+  border-radius: 12px;
+  background: linear-gradient(145deg, #1b1e24, #15171c);
+}
+
+.investment-wallet-balance span {
+  color: #aaa;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.investment-wallet-balance strong {
+  color: #e8bd62;
+  font-size: 25px;
+  overflow-wrap: anywhere;
+}
+
+.investment-modal .account-close:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.investment-modal .collatz-visualizer {
+  margin-top: 20px;
+}

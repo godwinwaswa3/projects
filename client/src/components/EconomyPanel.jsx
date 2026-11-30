@@ -1,3 +1,4 @@
+import CollatzRateVisualizer from './CollatzRateVisualizer'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Line } from 'react-chartjs-2'
 import {
@@ -248,8 +249,17 @@ function EconomyPanel() {
 
         <div>
           <span className="eyebrow">FINANCIAL GROWTH</span>
-          <h2>Credit Economy</h2>
+          <h2>
+  {session?.interestMode === 'collatz'
+    ? 'Collatz Economy Engine'
+    : 'Credit Economy'}
+</h2>
+
+        {session?.interestMode === 'collatz' && session?.status === 'active' && (
+          <CollatzRateVisualizer sessionId={session.sessionId} />
+        )}
         </div>
+
 
         <button
           className="economy-refresh"

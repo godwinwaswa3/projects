@@ -7,7 +7,9 @@ const helmet = require('helmet');
 const authRoutes = require('./src/routes/auth');
 const authMiddleware = require('./src/middleware/auth');
 const creditsRouter = require('./src/routes/credits');
+const walletRoutes = require('./src/routes/wallet');
 const featureRoutes = require('./src/routes/feature-api-routes');
+const gameExplorerRoutes = require('./src/routes/game-explorer');
 
 const app = express();
 
@@ -29,11 +31,17 @@ app.use('/api/auth', authRoutes);
 // PROTECTED CREDITS API
 // ===============================
 app.use('/api/credits', authMiddleware, creditsRouter);
+app.use('/api/wallet', authMiddleware, walletRoutes);
 
 // ===============================
 // FEATURES API
 // ===============================
 app.use('/api/features', featureRoutes);
+
+// ===============================
+// GAME EXPLORER API
+// ===============================
+app.use('/api/game-explorer', gameExplorerRoutes);
 
 // ===============================
 // HEALTH
@@ -58,5 +66,6 @@ app.listen(PORT, '127.0.0.1', () => {
   console.log('Auth:     /api/auth');
   console.log('Credits:  /api/credits');
   console.log('Features: /api/features');
+  console.log('Game Explorer: /api/game-explorer');
   console.log('======================================');
 });

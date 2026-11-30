@@ -974,7 +974,22 @@ router.post('/game/start', async (req, res) => {
       });
     }
 
-    // 3. Load authoritative economy configuration.
+    // 3. Validate the requested wallet allocation.
+    const initialAmount = String(req.body?.initialAmount ?? '').trim();
+
+    if (
+      !/^(?:0|[1-9]\d{0,15})(?:\.\d{1,2})?$/.test(initialAmount) ||
+      Number(initialAmount) <= 0
+    ) {
+      await conn.rollback();
+
+      return res.status(400).json({
+        success: false,
+        message: 'Enter a valid positive initial investment amount (maximum 2 decimal places)'
+      });
+    }
+
+    // 4. Load authoritative economy configuration.
     const [configs] = await conn.execute(
       `SELECT
          initial_balance,
@@ -992,7 +1007,9 @@ router.post('/game/start', async (req, res) => {
 
     const config = configs[0];
 
-    const baseBalance = Number(config.initial_balance);
+    // The wallet allocation, not the default config amount,
+    // becomes the economy session's starting balance.
+    const baseBalance = Number(initialAmount);
     const interestRate = Number(config.interest_rate);
     const compoundSeconds = Number(config.compound_seconds);
     const plotIntervalSeconds = Number(config.plot_interval_seconds);
@@ -1099,9 +1116,113 @@ router.post('/game/start', async (req, res) => {
     // New session receives purchased gas plus carried-forward gas.
     const gasAmount = purchasedGasAmount + carriedGas;
 
-    // 6. Create unique game session.
+    // 6. Allocate real wallet funds to this new game.
+    // The player row is already locked and existing sessions were
+    // checked above, so restoration cannot cause a second debit.
+
+    await conn.execute(
+      `INSERT IGNORE INTO player_wallets
+       (id, player_id, balance, currency)
+       VALUES (?, ?, 0.00, 'KES')`,
+      [crypto.randomUUID(), playerId]
+    );
+
+    const [wallets] = await conn.execute(
+      `SELECT id, balance, currency
+       FROM player_wallets
+       WHERE player_id = ?
+       FOR UPDATE`,
+      [playerId]
+    );
+
+    if (!wallets.length) {
+      throw new Error('Player wallet could not be created');
+    }
+
+    const wallet = wallets[0];
+
+    const [walletChecks] = await conn.execute(
+      `SELECT
+         balance,
+         balance < CAST(? AS DECIMAL(18,2)) AS insufficient
+       FROM player_wallets
+       WHERE id = ?`,
+      [initialAmount, wallet.id]
+    );
+
+    if (!walletChecks.length || Number(walletChecks[0].insufficient)) {
+      const availableBalance = walletChecks.length
+        ? String(walletChecks[0].balance)
+        : String(wallet.balance);
+
+      await conn.rollback();
+
+      return res.status(400).json({
+        success: false,
+        message: 'Insufficient wallet balance',
+        availableBalance,
+        requestedAmount: initialAmount,
+        currency: wallet.currency
+      });
+    }
+
+    const walletBalanceBefore = String(walletChecks[0].balance);
+
+    // Create the game ID before recording allocation so it can
+    // serve as the unique transaction reference.
     const gameSessionId = crypto.randomUUID();
 
+    const [walletDebit] = await conn.execute(
+      `UPDATE player_wallets
+       SET balance = balance - CAST(? AS DECIMAL(18,2))
+       WHERE id = ?
+         AND balance >= CAST(? AS DECIMAL(18,2))`,
+      [initialAmount, wallet.id, initialAmount]
+    );
+
+    if (walletDebit.affectedRows !== 1) {
+      await conn.rollback();
+
+      return res.status(400).json({
+        success: false,
+        message: 'Wallet balance changed or is insufficient. Please try again.'
+      });
+    }
+
+    const [walletAfterRows] = await conn.execute(
+      `SELECT balance
+       FROM player_wallets
+       WHERE id = ?`,
+      [wallet.id]
+    );
+
+    const walletBalanceAfter = String(walletAfterRows[0].balance);
+
+    await conn.execute(
+      `INSERT INTO wallet_transactions (
+         id,
+         wallet_id,
+         transaction_type,
+         amount,
+         balance_before,
+         balance_after,
+         reference_id,
+         description,
+         status
+       )
+       VALUES (?, ?, 'economy_allocation', ?, ?, ?, ?, ?, 'completed')`,
+      [
+        crypto.randomUUID(),
+        wallet.id,
+        initialAmount,
+        walletBalanceBefore,
+        walletBalanceAfter,
+        gameSessionId,
+        'Initial allocation to game economy session'
+      ]
+    );
+
+    // 7. Create unique game session.
     await conn.execute(
       `INSERT INTO game_sessions (id, player_id)
        VALUES (?, ?)`,
@@ -1124,7 +1245,12 @@ router.post('/game/start', async (req, res) => {
          gas_consumed,
          gas_balance,
          last_gas_update,
-         status
+         status,
+         interest_mode,
+         collatz_min_rate,
+         collatz_max_rate,
+         collatz_smooth_factor,
+         collatz_current_rate
        )
        VALUES (
          ?,
@@ -1140,7 +1266,12 @@ router.post('/game/start', async (req, res) => {
          0,
          ?,
          NOW(6),
-         'active'
+         'active',
+         'collatz',
+         0.50000000,
+         12.00000000,
+         0.30000000,
+         6.25000000
        )`,
       [
         playerId,
@@ -1190,6 +1321,11 @@ router.post('/game/start', async (req, res) => {
       gasCarriedForward: carriedGas,
       gasBalance: gasAmount,
       credits: newCredits,
+      wallet: {
+        balance: walletBalanceAfter,
+        allocated: initialAmount,
+        currency: wallet.currency
+      },
       economy: {
         sessionId: economySessionId,
         status: 'active',

@@ -1,13 +1,18 @@
+import CollatzRateVisualizer from './components/CollatzRateVisualizer'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import AccountModal from './components/AccountModal'
 import CreditWallet from './components/CreditWallet'
+import FinancialWallet from './components/FinancialWallet'
 import EconomyPanel from './components/EconomyPanel'
+import GameExplorer from './components/GameExplorer'
+import AdminGameExplorer from './components/AdminGameExplorer'
 import {
   getAuthToken,
   getCurrentAccount,
   saveAuthSession,
   clearAuthSession,
   getCredits,
+  getWallet,
   claimMilestone,
     startGameSession,
   getCurrentGameSession,
@@ -19,6 +24,20 @@ import {
 import './App.css'
 
 const SIZE = 4
+
+function normalizeRoute(path) {
+  const allowed = [
+    '/',
+    '/play',
+    '/wallet',
+    '/economy',
+    '/game-explorer',
+    '/admin/game-explorer',
+    '/account'
+  ]
+
+  return allowed.includes(path) ? path : '/'
+}
 
 function createEmptyBoard() {
   return Array.from({ length: SIZE }, () => Array(SIZE).fill(0))
@@ -122,6 +141,16 @@ function App() {
   const [score, setScore] = useState(0)
   const [milestoneQueue, setMilestoneQueue] = useState([])
 const [rewardMessage, setRewardMessage] = useState('')
+
+  useEffect(() => {
+    if (!rewardMessage) return
+
+    const timeout = setTimeout(() => {
+      setRewardMessage('')
+    }, 4000)
+
+    return () => clearTimeout(timeout)
+  }, [rewardMessage])
 const [finalizationAttempt, setFinalizationAttempt] = useState(0)
   
 const [credits, setCredits] = useState(null)
@@ -131,6 +160,30 @@ const [creditsError, setCreditsError] = useState('')
 const [account, setAccount] = useState(null)
 const [accountModalOpen, setAccountModalOpen] = useState(false)
 const [authReady, setAuthReady] = useState(false)
+
+  const [route, setRoute] = useState(() =>
+    normalizeRoute(window.location.pathname)
+  )
+
+  useEffect(() => {
+    function handlePopState() {
+      setRoute(normalizeRoute(window.location.pathname))
+    }
+
+    window.addEventListener('popstate', handlePopState)
+    return () => window.removeEventListener('popstate', handlePopState)
+  }, [])
+
+  const navigate = useCallback((path) => {
+    const nextPath = normalizeRoute(path)
+
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath)
+    }
+
+    setRoute(nextPath)
+    window.scrollTo(0, 0)
+  }, [])
   
   const [best, setBest] = useState(() => {
     try {
@@ -142,6 +195,24 @@ const [authReady, setAuthReady] = useState(false)
   const [gameOver, setGameOver] = useState(false)
   const [won, setWon] = useState(false)
   const [gameSessionReady, setGameSessionReady] = useState(false)
+
+  const [investmentModalOpen, setInvestmentModalOpen] = useState(false)
+  const [investmentAmount, setInvestmentAmount] = useState('')
+  const [investmentWalletBalance, setInvestmentWalletBalance] = useState('0.00')
+  const [investmentCurrency, setInvestmentCurrency] = useState('KES')
+  const [investmentLoading, setInvestmentLoading] = useState(false)
+  const [investmentError, setInvestmentError] = useState('')
+  const [investmentEconomySessionId, setInvestmentEconomySessionId] = useState(null)
+
+
+  const refreshInvestmentWallet = useCallback(async () => {
+    const response = await getWallet()
+    const wallet = response.wallet || response.data?.wallet || response
+
+    setInvestmentWalletBalance(String(wallet.balance ?? '0.00'))
+    setInvestmentCurrency(wallet.currency || 'KES')
+    return wallet
+  }, [])
 
   const sessionPromiseRef = useRef(null)
 const scoreClaimedRef = useRef(false)
@@ -155,104 +226,116 @@ const gameInitializationPromiseRef = useRef(null)
   
   const [touchStart, setTouchStart] = useState(null)
 
-const createGameSession = useCallback(() => {
-  const promise = startGameSession().then(response => {
+const createGameSession = useCallback((initialAmount) => {
+  const promise = startGameSession(initialAmount).then(response => {
     if (!response.sessionId) {
       throw new Error('Server did not return a game session ID')
     }
-
     return response
   })
 
   sessionPromiseRef.current = promise
-
   return promise
 }, [])
   
 const startNewGame = useCallback(async () => {
   if (startingGameRef.current) return
-
   startingGameRef.current = true
 
   try {
     const previousSessionPromise = sessionPromiseRef.current
 
-    // Never reset an unfinished game.
     if (previousSessionPromise && !gameOver) {
-      setRewardMessage(
-        'Finish the current game before starting another.'
-      )
+      setRewardMessage('Finish the current game before starting another.')
       return
     }
 
-    // A completed game must be rewarded before a new session starts.
     if (previousSessionPromise && gameOver) {
       if (!scoreClaimedRef.current) {
-        throw new Error(
-          'Final score submission has not started yet. Please try again.'
-        )
+        throw new Error('Final score submission has not started yet. Please try again.')
       }
 
       const finalization = await finalizationPromiseRef.current
-
       if (!finalization || !finalization.success) {
-        throw new Error(
-          'The previous game was not finalized. Please retry before starting another.'
-        )
+        throw new Error('The previous game was not finalized. Please retry.')
       }
 
-      await Promise.all([
-        gasQueueRef.current,
-        stateQueueRef.current
-      ])
+      await Promise.all([gasQueueRef.current, stateQueueRef.current])
     }
 
-    // Do not allow moves until the new session and initial board are saved.
     setGameSessionReady(false)
-
-    // The backend now has permission to create a new session.
-    const nextSessionPromise = createGameSession()
-    const nextSession = await nextSessionPromise
-
-    const nextBoard = newGameBoard()
-
-    boardRef.current = nextBoard
-    scoreRef.current = 0
-    sessionPromiseRef.current = nextSessionPromise
-
-    scoreClaimedRef.current = false
-    gasQueueRef.current = Promise.resolve()
-
-    setBoard(nextBoard)
-    setScore(0)
-    setGameOver(false)
-    setWon(false)
-    setRewardMessage('')
-    setMilestoneQueue([])
-
-    // Persist the initial board immediately.
-    stateQueueRef.current = saveGameState(
-      nextSession.sessionId,
-      nextBoard,
-      0,
-      false,
-      false
-    )
-
-    await stateQueueRef.current
-    setGameSessionReady(true)
+    setInvestmentError('')
+    setInvestmentAmount('')
+    await refreshInvestmentWallet()
+    setInvestmentModalOpen(true)
 
   } catch (error) {
-    console.error('New game start error:', error)
-
-    setRewardMessage(
-      error.message || 'Could not start a new game.'
-    )
-
+    console.error('Investment preparation error:', error)
+    setRewardMessage(error.message || 'Could not prepare a new game.')
   } finally {
     startingGameRef.current = false
   }
-}, [createGameSession, gameOver])
+}, [gameOver, refreshInvestmentWallet])
+
+  async function submitInvestment(event) {
+    event.preventDefault()
+    if (investmentLoading) return
+
+    const raw = investmentAmount.trim()
+    if (!/^(?:0|[1-9]\d{0,15})(?:\.\d{1,2})?$/.test(raw) || Number(raw) <= 0) {
+      setInvestmentError('Enter a positive amount with no more than 2 decimal places.')
+      return
+    }
+
+    if (Number(raw) > Number(investmentWalletBalance)) {
+      setInvestmentError('Insufficient wallet balance for this investment.')
+      return
+    }
+
+    setInvestmentLoading(true)
+    setInvestmentError('')
+
+    try {
+      const amount = Number(raw).toFixed(2)
+      const nextSessionPromise = createGameSession(amount)
+      const nextSession = await nextSessionPromise
+      const economySessionId = Number(
+        nextSession.economySessionId ?? nextSession.economy?.sessionId
+      )
+      if (!Number.isInteger(economySessionId) || economySessionId <= 0) {
+        throw new Error('The server did not return a valid economy session ID.')
+      }
+      setInvestmentEconomySessionId(economySessionId)
+      const nextBoard = newGameBoard()
+
+      boardRef.current = nextBoard
+      scoreRef.current = 0
+      sessionPromiseRef.current = nextSessionPromise
+      scoreClaimedRef.current = false
+      gasQueueRef.current = Promise.resolve()
+
+      setBoard(nextBoard)
+      setScore(0)
+      setGameOver(false)
+      setWon(false)
+      setRewardMessage('')
+      setMilestoneQueue([])
+
+      stateQueueRef.current = saveGameState(
+        nextSession.sessionId, nextBoard, 0, false, false
+      )
+      await stateQueueRef.current
+
+      await refreshInvestmentWallet()
+      setGameSessionReady(true)
+    } catch (error) {
+      console.error('Investment/game start failed:', error)
+      setInvestmentError(error.message || 'Could not start game session.')
+      refreshInvestmentWallet().catch(() => {})
+    } finally {
+      setInvestmentLoading(false)
+    }
+  }
 
   useEffect(() => {
   if (!authReady) return
@@ -316,32 +399,17 @@ const startNewGame = useCallback(async () => {
         }
       }
 
-      // Create and persist one new session.
+      // No active session: require investment before creating one.
       sessionPromiseRef.current = null
 
-      const newSessionPromise = createGameSession()
-      const newSession = await newSessionPromise
-      const initialBoard = newGameBoard()
-
-      sessionPromiseRef.current = newSessionPromise
-
-      stateQueueRef.current = saveGameState(
-        newSession.sessionId,
-        initialBoard,
-        0,
-        false,
-        false
-      )
-
-      await stateQueueRef.current
-
       return {
-        session: newSession,
-        board: initialBoard,
+        session: null,
+        board: newGameBoard(),
         score: 0,
         won: false,
         gameOver: false,
-        isNew: true
+        isNew: false,
+        needsInvestment: true
       }
     })()
 
@@ -363,6 +431,21 @@ const startNewGame = useCallback(async () => {
 
   initializationPromise.then(result => {
     if (cancelled) return
+
+    if (result.needsInvestment) {
+      boardRef.current = result.board
+      scoreRef.current = 0
+      setBoard(result.board)
+      setScore(0)
+      setWon(false)
+      setGameOver(false)
+      setGameSessionReady(false)
+      setInvestmentError('')
+      refreshInvestmentWallet()
+        .then(() => setInvestmentModalOpen(true))
+        .catch(error => setInvestmentError(error.message || 'Unable to load wallet'))
+      return
+    }
 
     boardRef.current = result.board
     scoreRef.current = result.score
@@ -699,6 +782,8 @@ useEffect(() => {
 
   useEffect(() => {
     function handleKeyDown(event) {
+      if (route !== '/play') return
+
       const directions = {
         ArrowLeft: 'left',
         ArrowRight: 'right',
@@ -721,7 +806,7 @@ useEffect(() => {
     window.addEventListener('keydown', handleKeyDown)
 
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [move, startNewGame])
+  }, [move, startNewGame, route])
 
   function handleAuthenticated(user) {
   setAccount(user)
@@ -789,6 +874,42 @@ function handleSignedOut() {
 </div>
       </header>
 
+      <nav className="route-nav">
+        {[
+          ['/', 'Home'],
+          ['/play', 'Play'],
+          ['/wallet', 'Wallet'],
+          ['/economy', 'Economy'],
+          ['/game-explorer', 'Game Explorer'],
+          ['/admin/game-explorer', 'Admin Explorer'],
+          ['/account', 'Account']
+        ].map(([path, label]) => (
+          <button
+            key={path}
+            className={route === path ? 'route-nav-active' : ''}
+            onClick={() => navigate(path)}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      {route !== '/' && route !== '/play' && (
+        <section className="route-heading">
+          <span className="eyebrow">DRISSNOW</span>
+          <h2>
+            {{
+              '/wallet': 'Peanut Credits Wallet',
+              '/economy': 'Your Economy',
+              '/game-explorer': 'Game Explorer',
+              '/admin/game-explorer': 'Platform Explorer',
+              '/account': 'Your Account'
+            }[route]}
+          </h2>
+        </section>
+      )}
+
+      {route === '/' && (
       <section className="dashboard">
         <div className="welcome">
           <span className="eyebrow">YOUR GAME SPACE</span>
@@ -839,7 +960,9 @@ function handleSignedOut() {
           
         </div>
       </section>
+      )}
 
+      {route === '/play' && (
       <section className="game-section">
         <div className="game-heading">
           <div>
@@ -850,6 +973,50 @@ function handleSignedOut() {
           <button className="new-game-button" onClick={startNewGame}>
             <span>↻</span> New game
           </button>
+        </div>
+
+        <div className="stats play-stats">
+          <div className="stat-card">
+            <span>CURRENT SCORE</span>
+            <strong>{score.toLocaleString()}</strong>
+          </div>
+
+          <div className="stat-card">
+            <span>BEST SCORE</span>
+            <strong>{best.toLocaleString()}</strong>
+          </div>
+
+          <div className="stat-card">
+            <span>TOP TILE</span>
+            <strong>{highestTile.toLocaleString()}</strong>
+          </div>
+
+          <div className="stat-card credits-stat">
+            <span>PEANUT CREDITS</span>
+
+            <button
+              type="button"
+              className="credits-value-button"
+              onClick={loadCredits}
+              disabled={creditsLoading}
+              aria-label="Refresh Peanut Credits"
+              title="Refresh Peanut Credits"
+            >
+              <strong>
+                {creditsLoading
+                  ? '...'
+                  : credits !== null
+                    ? credits.toLocaleString()
+                    : '--'}
+              </strong>
+            </button>
+
+            {creditsError && (
+              <small className="credits-error">
+                {creditsError}
+              </small>
+            )}
+          </div>
         </div>
 
         <div
@@ -905,15 +1072,54 @@ function handleSignedOut() {
           <span className="mobile-hint">Swipe to move tiles</span>
         </div>
       </section>
+      )}
 
-            <CreditWallet
-        credits={credits}
-        loading={creditsLoading}
-        onRefresh={loadCredits}
-      />
+      {route === '/wallet' && (
+        <FinancialWallet />
+      )}
 
-            <EconomyPanel />
+      <div hidden={route !== '/economy'}>
+        <EconomyPanel />
+      </div>
 
+      {route === '/game-explorer' && (
+        account?.playerId
+          ? <GameExplorer key={account.playerId} />
+          : <p className="route-message">Sign in to view your Game Explorer.</p>
+      )}
+
+      {route === '/admin/game-explorer' && account?.playerId && (
+        <AdminGameExplorer />
+      )}
+
+      {route === '/account' && (
+        <section className="route-message">
+          {account ? (
+            <>
+              <h3>{account.username || account.email || 'Signed-in account'}</h3>
+              <p>Your Drissnow account is active.</p>
+              <button
+                className="new-game-button"
+                onClick={() => setAccountModalOpen(true)}
+              >
+                Manage account
+              </button>
+            </>
+          ) : (
+            <>
+              <p>Sign in to access your account.</p>
+              <button
+                className="new-game-button"
+                onClick={() => setAccountModalOpen(true)}
+              >
+                Sign in
+              </button>
+            </>
+          )}
+        </section>
+      )}
+
+      {route === '/' && (
       <section className="bottom-grid">
         <div className="info-card">
           <div className="info-icon">✦</div>
@@ -931,12 +1137,122 @@ function handleSignedOut() {
           </div>
         </div>
       </section>
+      )}
 
       <footer>
         <span>DRISSNOW</span>
         <span>REAL PLAY. REAL PROGRESS.</span>
       </footer>
       
+{investmentModalOpen && (
+  <div
+    className="account-backdrop investment-modal-backdrop"
+    onClick={() => {
+      if (investmentLoading) return
+      setInvestmentModalOpen(false)
+      setInvestmentError('')
+      setGameSessionReady(Boolean(sessionPromiseRef.current) && !gameOver)
+    }}
+  >
+    <form
+      className="account-modal investment-modal"
+      onClick={event => event.stopPropagation()}
+      onSubmit={submitInvestment}
+    >
+      <button
+        type="button"
+        className="account-close"
+        aria-label="Close investment modal"
+        disabled={investmentLoading}
+        onClick={() => {
+          setInvestmentModalOpen(false)
+          setInvestmentError('')
+          setGameSessionReady(Boolean(sessionPromiseRef.current) && !gameOver)
+        }}
+      >×</button>
+
+      {investmentEconomySessionId ? (
+        <>
+          <span className="eyebrow">DRISSNOW ECONOMY</span>
+          <h2>Economy Session Running</h2>
+          <p className="account-description">
+            Your investment is active. Live rates and compounded balance update from the server.
+          </p>
+
+          <CollatzRateVisualizer sessionId={investmentEconomySessionId} />
+
+          <button
+            type="button"
+            className="account-submit"
+            onClick={() => {
+              setInvestmentModalOpen(false)
+              setGameSessionReady(true)
+            }}
+          >
+            Continue to Game
+          </button>
+        </>
+      ) : (
+        <>
+          <span className="eyebrow">DRISSNOW ECONOMY</span>
+          <h2>Start Economy Session</h2>
+
+          <p className="account-description">
+            Choose the amount you want to invest from your wallet.
+          </p>
+
+          <div className="investment-wallet-balance">
+            <span>AVAILABLE WALLET BALANCE</span>
+            <strong>
+              {investmentCurrency} {Number(investmentWalletBalance).toLocaleString(undefined, {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2
+              })}
+            </strong>
+          </div>
+
+          <label htmlFor="investment-amount">
+            Investment amount ({investmentCurrency})
+          </label>
+
+          <input
+            id="investment-amount"
+            autoFocus
+            type="number"
+            min="0.01"
+            step="0.01"
+            value={investmentAmount}
+            onChange={event => setInvestmentAmount(event.target.value)}
+            placeholder="Enter amount"
+            disabled={investmentLoading}
+            required
+          />
+
+          <CollatzRateVisualizer />
+
+          {investmentError && (
+            <p className="account-error" role="alert">{investmentError}</p>
+          )}
+
+          {Number(investmentWalletBalance) <= 0 && (
+            <p className="account-error">
+              Your wallet has no funds available. Deposit funds before starting.
+            </p>
+          )}
+
+          <button
+            type="submit"
+            className="account-submit"
+            disabled={investmentLoading || Number(investmentWalletBalance) <= 0}
+          >
+            {investmentLoading ? 'Starting...' : 'Start Economy Session'}
+          </button>
+        </>
+      )}
+    </form>
+  </div>
+)}
+
 {accountModalOpen && (
   <AccountModal
     account={account}

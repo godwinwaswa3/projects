@@ -1,5 +1,5 @@
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   redeemCreditCode,
   useCredit
@@ -14,6 +14,17 @@ export default function CreditWallet({
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [messageType, setMessageType] = useState('')
+
+  useEffect(() => {
+    if (!message) return
+
+    const timeout = setTimeout(() => {
+      setMessage('')
+      setMessageType('')
+    }, 5000)
+
+    return () => clearTimeout(timeout)
+  }, [message, messageType])
 
   async function handleRedeem(event) {
     event.preventDefault()
