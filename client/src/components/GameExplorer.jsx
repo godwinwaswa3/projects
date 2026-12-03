@@ -4,6 +4,7 @@ import {
   getGameExplorerHistory,
   getGameExplorerSession
 } from '../api/api'
+import GameExplorerVisuals from './GameExplorerVisuals'
 import './GameExplorer.css'
 
 function number(value) {
@@ -61,88 +62,7 @@ function GasValue({ label, value }) {
 }
 
 function SessionDetails({ session }) {
-  const carriedIn = Math.max(
-    0,
-    number(session.duration_seconds) - number(session.gas_issued)
-  )
-
-  return (
-    <div className="gx-session-details">
-      <div className="gx-detail-grid">
-        <div>
-          <span>Game session ID</span>
-          <strong className="gx-session-id">{session.game_session_id}</strong>
-        </div>
-        <div>
-          <span>Game status</span>
-          <strong>{session.game_status}</strong>
-        </div>
-        <div>
-          <span>Final score</span>
-          <strong>{formatNumber(session.final_score)}</strong>
-        </div>
-        <div>
-          <span>Current score</span>
-          <strong>{formatNumber(session.current_score)}</strong>
-        </div>
-        <div>
-          <span>Score gas checkpoint</span>
-          <strong>{formatNumber(session.gas_score_checkpoint)}</strong>
-        </div>
-        <div>
-          <span>Game won</span>
-          <strong>{session.game_won ? 'Yes' : 'No'}</strong>
-        </div>
-        <div>
-          <span>Started</span>
-          <strong>{formatDate(session.started_at)}</strong>
-        </div>
-        <div>
-          <span>Completed</span>
-          <strong>{formatDate(session.completed_at)}</strong>
-        </div>
-        <div>
-          <span>Economy status</span>
-          <strong>{session.economy_status || 'No economy session'}</strong>
-        </div>
-        <div>
-          <span>Economy duration</span>
-          <strong>{formatDuration(session.duration_seconds)}</strong>
-        </div>
-        <div>
-          <span>Gas issued</span>
-          <strong>{formatGas(session.gas_issued)}</strong>
-        </div>
-        <div>
-          <span>Gas consumed</span>
-          <strong>{formatGas(session.gas_consumed)}</strong>
-        </div>
-        <div>
-          <span>Gas remaining</span>
-          <strong>{formatGas(session.gas_balance)}</strong>
-        </div>
-        <div>
-          <span>Estimated carry-in</span>
-          <strong>{formatGas(carriedIn)}</strong>
-        </div>
-        <div>
-          <span>Final economy balance</span>
-          <strong>
-            {session.final_balance == null
-              ? 'Not recorded'
-              : number(session.final_balance).toLocaleString(undefined, {
-                  maximumFractionDigits: 4
-                })}
-          </strong>
-        </div>
-      </div>
-
-      <p className="gx-accounting-note">
-        Estimated carry-in is derived from session duration minus gas issued.
-        It is not a separately recorded transaction.
-      </p>
-    </div>
-  )
+  return <GameExplorerVisuals session={session} />
 }
 
 export default function GameExplorer() {

@@ -251,6 +251,7 @@ router.get('/session/:id', async (req, res) => {
          g.reward_claimed,
          g.game_won,
          g.game_over,
+         g.trading_position,
          g.started_at,
          g.completed_at,
          e.id AS economy_session_id,
@@ -282,6 +283,206 @@ router.get('/session/:id', async (req, res) => {
     }
 
     const row = rows[0];
+    const economySessionId = row.economy_session_id;
+
+    const [
+      [moves],
+      [merges],
+      [periods],
+      [fairnessRows],
+      [fairnessPeriods]
+    ] = await Promise.all([
+      pool.execute(
+        `SELECT
+           move_sequence,
+           merge_count,
+           period_index,
+           created_at
+         FROM game_move_events
+         WHERE game_session_id = ?
+         ORDER BY move_sequence ASC`,
+        [sessionId]
+      ),
+
+      pool.execute(
+        `SELECT
+           merge_sequence,
+           merged_tile,
+           collatz_seed,
+           odd_transitions,
+           even_transitions,
+           collatz_steps,
+           period_index,
+           created_at
+         FROM game_merge_events
+         WHERE game_session_id = ?
+         ORDER BY merge_sequence ASC`,
+        [sessionId]
+      ),
+
+      economySessionId
+        ? pool.execute(
+            `SELECT
+               period_index,
+               seed,
+               collatz_steps,
+               rate_percent,
+               balance_before,
+               balance_after,
+               odd_transitions,
+               even_transitions,
+               smoothing_factor,
+               move_count,
+               merge_efficiency,
+               created_at
+             FROM economy_rate_periods
+             WHERE session_id = ?
+             ORDER BY period_index ASC`,
+            [economySessionId]
+          )
+        : Promise.resolve([[]]),
+
+      pool.execute(
+        `SELECT
+           id,
+           server_seed_hash,
+           client_seed,
+           trading_position,
+           status,
+           created_at,
+           locked_at,
+           revealed_at
+         FROM provably_fair_sessions
+         WHERE game_session_id = ?
+           AND player_id = ?
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [sessionId, req.playerId]
+      ),
+
+      pool.execute(
+        `SELECT
+           period_index,
+           nonce,
+           commitment_hash,
+           client_seed,
+           event_count,
+           event_digest,
+           hmac_digest,
+           random_byte,
+           outcome,
+           player_position,
+           risk_percent,
+           rate_percent,
+           balance_before,
+           balance_after,
+           smoothing_factor,
+           move_count,
+           merge_efficiency,
+           created_at
+         FROM provably_fair_periods
+         WHERE game_session_id = ?
+         ORDER BY period_index ASC`,
+        [sessionId]
+      )
+    ]);
+
+    const toNumber = value =>
+      value === null || value === undefined ? null : Number(value);
+
+    const normalizedMoves = moves.map(item => ({
+      ...item,
+      move_sequence: toNumber(item.move_sequence),
+      merge_count: toNumber(item.merge_count),
+      period_index: toNumber(item.period_index)
+    }));
+
+    const normalizedMerges = merges.map(item => ({
+      ...item,
+      merged_tile: toNumber(item.merged_tile),
+      collatz_seed: toNumber(item.collatz_seed),
+      merge_sequence: toNumber(item.merge_sequence),
+      odd_transitions: toNumber(item.odd_transitions),
+      even_transitions: toNumber(item.even_transitions),
+      collatz_steps: toNumber(item.collatz_steps),
+      period_index: toNumber(item.period_index)
+    }));
+
+    const normalizedPeriods = periods.map(item => ({
+      ...item,
+      period_index: toNumber(item.period_index),
+      seed: toNumber(item.seed),
+      collatz_steps: toNumber(item.collatz_steps),
+      rate_percent: toNumber(item.rate_percent),
+      balance_before: toNumber(item.balance_before),
+      balance_after: toNumber(item.balance_after),
+      odd_transitions: toNumber(item.odd_transitions),
+      even_transitions: toNumber(item.even_transitions),
+      smoothing_factor: toNumber(item.smoothing_factor),
+      move_count: toNumber(item.move_count),
+      merge_efficiency: toNumber(item.merge_efficiency)
+    }));
+
+    const normalizedFairnessPeriods = fairnessPeriods.map(item => ({
+      ...item,
+      period_index: toNumber(item.period_index),
+      nonce: toNumber(item.nonce),
+      event_count: toNumber(item.event_count),
+      random_byte: toNumber(item.random_byte),
+      risk_percent: toNumber(item.risk_percent),
+      rate_percent: toNumber(item.rate_percent),
+      balance_before: toNumber(item.balance_before),
+      balance_after: toNumber(item.balance_after),
+      smoothing_factor: toNumber(item.smoothing_factor),
+      move_count: toNumber(item.move_count),
+      merge_efficiency: toNumber(item.merge_efficiency)
+    }));
+
+    const fairness = fairnessRows[0] || null;
+
+    const totalMoves = normalizedMoves.length;
+    const totalMerges = normalizedMerges.length;
+    const movesWithMerges = normalizedMoves.filter(
+      item => item.merge_count > 0
+    ).length;
+
+    const rates = normalizedPeriods
+      .map(item => item.rate_percent)
+      .filter(Number.isFinite);
+
+    const balanceChanges = normalizedPeriods
+      .filter(item =>
+        Number.isFinite(item.balance_before) &&
+        Number.isFinite(item.balance_after)
+      )
+      .map(item => item.balance_after - item.balance_before);
+
+    const analytics = {
+      summary: {
+        total_moves: totalMoves,
+        total_merges: totalMerges,
+        moves_with_merges: movesWithMerges,
+        merge_move_percentage: totalMoves
+          ? Number((movesWithMerges / totalMoves * 100).toFixed(2))
+          : 0,
+        average_merges_per_move: totalMoves
+          ? Number((totalMerges / totalMoves).toFixed(3))
+          : 0,
+        average_rate_percent: rates.length
+          ? Number((rates.reduce((sum, value) => sum + value, 0) / rates.length).toFixed(6))
+          : null,
+        minimum_rate_percent: rates.length ? Math.min(...rates) : null,
+        maximum_rate_percent: rates.length ? Math.max(...rates) : null,
+        total_period_balance_change: balanceChanges.length
+          ? Number(balanceChanges.reduce((sum, value) => sum + value, 0).toFixed(8))
+          : null
+      },
+      moves: normalizedMoves,
+      merges: normalizedMerges,
+      periods: normalizedPeriods,
+      fairness,
+      fairnessPeriods: normalizedFairnessPeriods
+    };
 
     return res.json({
       success: true,
@@ -294,7 +495,8 @@ router.get('/session/:id', async (req, res) => {
         gas_issued: Number(row.gas_issued || 0),
         gas_consumed: Number(row.gas_consumed || 0),
         gas_balance: Number(row.gas_balance || 0),
-        game_status: row.completed_at ? 'completed' : 'unfinished'
+        game_status: row.completed_at ? 'completed' : 'unfinished',
+        analytics
       }
     });
   } catch (err) {
@@ -307,7 +509,6 @@ router.get('/session/:id', async (req, res) => {
   }
 });
 
-// =====================================================
 // ADMIN: PLATFORM OVERVIEW
 // GET /api/game-explorer/admin/overview
 // =====================================================

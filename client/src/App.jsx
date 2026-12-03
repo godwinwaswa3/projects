@@ -562,6 +562,7 @@ const startNewGame = useCallback(async () => {
     if (cancelled) return
 
     if (result.needsInvestment) {
+      setInvestmentEconomySessionId(null)
       setTradingPosition('odd')
       boardRef.current = result.board
       scoreRef.current = 0
@@ -576,6 +577,14 @@ const startNewGame = useCallback(async () => {
       investmentPromptRef.current = false
       return
     }
+
+    // Restore the linked economy session so Live P&L resumes after refresh.
+    const restoredEconomySessionId = Number(result.session.economySessionId)
+    setInvestmentEconomySessionId(
+      Number.isInteger(restoredEconomySessionId) && restoredEconomySessionId > 0
+        ? restoredEconomySessionId
+        : null
+    )
 
     // Restore the immutable trading position with the saved game.
     setTradingPosition(result.session.tradingPosition || 'odd')
@@ -1260,7 +1269,7 @@ function handleSignedOut() {
             <span>NEW GAME</span>
             <button
               type="button"
-              className="new-game-button"
+              className="credits-value-button new-game-button"
               onClick={startNewGame}
             >
               NEW
@@ -1445,14 +1454,9 @@ function handleSignedOut() {
         </>
       ) : (
         <>
-          <span className="eyebrow">DRISSNOW ECONOMY</span>
-          <h2>Start Economy Session</h2>
-
-          <p className="account-description">
-            Choose the amount you want to invest from your wallet.
-          </p>
-
-          <label htmlFor="investment-wallet">SELECT WALLET</label>
+          <div className="investment-wallet-advanced-row">
+            <div className="investment-wallet-select-field">
+              <label htmlFor="investment-wallet">SELECT WALLET</label>
           <select
             id="investment-wallet"
             value={investmentWalletId}
@@ -1475,45 +1479,14 @@ function handleSignedOut() {
               </option>
             ))}
           </select>
-
-          <div className="investment-wallet-balance">
-            <span>AVAILABLE WALLET BALANCE</span>
-            <strong>
-              {investmentCurrency} {Number(investmentWalletBalance).toLocaleString(undefined, {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2
-              })}
-            </strong>
+            </div>
+            <div className="investment-advanced-slot">
+              
+            </div>
           </div>
 
-          <details className="investment-advanced">
-            <summary>Advanced settings <span>Trading position · Fairness</span></summary>
-
-            <fieldset className="trading-position-fieldset" disabled={investmentLoading}>
-              <legend>Trading position</legend>
-              <label>
-                <input type="radio" name="trading-position" value="odd"
-                  checked={tradingPosition === 'odd'}
-                  onChange={() => setTradingPosition('odd')} />
-                ODD
-              </label>
-              <label>
-                <input type="radio" name="trading-position" value="even"
-                  checked={tradingPosition === 'even'}
-                  onChange={() => setTradingPosition('even')} />
-                EVEN
-              </label>
-            </fieldset>
-
-            <ProvablyFairPanel
-              commitment={commitment}
-              clientSeed={clientSeed}
-              loading={fairnessLoading}
-              error={fairnessError}
-              onRefresh={prepareFairness}
-            />
-          </details>
-
+          <div className="investment-input-balance-row">
+            <div className="investment-amount-field">
           <label htmlFor="investment-amount">
             Investment amount ({investmentCurrency})
           </label>
@@ -1530,6 +1503,36 @@ function handleSignedOut() {
             disabled={investmentLoading}
             required
           />
+            </div>
+<div className="investment-wallet-balance">
+            <span>AVAILABLE WALLET BALANCE</span>
+            <strong>
+              {investmentCurrency} {Number(investmentWalletBalance).toLocaleString(undefined, {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2
+              })}
+            </strong>
+          </div>
+          </div>
+
+          <div className="visible-trading-position">
+            <span className="trading-position-label">TRADING POSITION</span>
+            <fieldset className="trading-position-fieldset" disabled={investmentLoading}>
+              <legend>Trading position</legend>
+              <label>
+                <input type="radio" name="trading-position" value="odd"
+                  checked={tradingPosition === 'odd'}
+                  onChange={() => setTradingPosition('odd')} />
+                ODD
+              </label>
+              <label>
+                <input type="radio" name="trading-position" value="even"
+                  checked={tradingPosition === 'even'}
+                  onChange={() => setTradingPosition('even')} />
+                EVEN
+              </label>
+            </fieldset>
+          </div>
 
 
           <section className="investment-quick-risk">
@@ -1558,6 +1561,21 @@ function handleSignedOut() {
               Losses can compound.
             </p>
           </section>
+
+          <details className="investment-advanced">
+            <summary>Advanced settings <span>Fairness</span></summary>
+
+            
+
+            <ProvablyFairPanel
+              commitment={commitment}
+              clientSeed={clientSeed}
+              loading={fairnessLoading}
+              error={fairnessError}
+              onRefresh={prepareFairness}
+            />
+          </details>
+
 
           {investmentError && (
             <p className="account-error" role="alert">{investmentError}</p>

@@ -1,0 +1,721 @@
+import { useCallback, useEffect, useState } from 'react'
+import {
+  getGameExplorerOverview,
+  getGameExplorerHistory,
+  getGameExplorerSession
+} from '../api/api'
+import './GameExplorer.css'
+
+function number(value) {
+  return Number(value || 0)
+}
+
+function formatNumber(value) {
+  return number(value).toLocaleString()
+}
+
+function formatGas(value) {
+  return number(value).toLocaleString(undefined, {
+    maximumFractionDigits: 2
+  })
+}
+
+function formatDate(value) {
+  if (!value) return 'Not recorded'
+
+  const date = new Date(value)
+
+  if (Number.isNaN(date.getTime())) return 'Not recorded'
+
+  return date.toLocaleString()
+}
+
+function formatDuration(value) {
+  const seconds = Math.max(0, number(value))
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  const remaining = seconds % 60
+
+  if (hours) return `${hours}h ${minutes}m`
+  if (minutes) return `${minutes}m ${remaining}s`
+  return `${remaining}s`
+}
+
+function StatCard({ label, value, detail }) {
+  return (
+    <div className="gx-stat-card">
+      <span className="gx-stat-label">{label}</span>
+      <strong className="gx-stat-value">{value}</strong>
+      {detail && <span className="gx-stat-detail">{detail}</span>}
+    </div>
+  )
+}
+
+function GasValue({ label, value }) {
+  return (
+    <div className="gx-gas-value">
+      <span>{label}</span>
+      <strong>{formatGas(value)}</strong>
+    </div>
+  )
+}
+
+function SessionDetails({ session }) {
+  const analytics = session.analytics || {}
+  const summary = analytics.summary || {}
+  const moves = analytics.moves || []
+  const merges = analytics.merges || []
+  const periods = analytics.periods || []
+  const fairness = analytics.fairness
+  const fairnessPeriods = analytics.fairnessPeriods || []
+
+  // Build the chronological profit/loss trail from recorded economy periods.
+  let cumulativeChange = 0
+
+  const periodTrail = periods.map(period => {
+    const before = period.balance_before
+    const after = period.balance_after
+
+    const hasBalances =
+      before !== null && before !== undefined &&
+      after !== null && after !== undefined &&
+      Number.isFinite(Number(before)) &&
+      Number.isFinite(Number(after))
+
+    const change = hasBalances
+      ? Number(after) - Number(before)
+      : null
+
+    if (change !== null) cumulativeChange += change
+
+    const status = change === null
+      ? 'neutral'
+      : change > 0
+        ? 'profit'
+        : change < 0
+          ? 'loss'
+          : 'neutral'
+
+    const periodMerges = merges.filter(
+      merge => Number(merge.period_index) === Number(period.period_index)
+    ).length
+
+    return {
+      ...period,
+      change,
+      cumulativeChange: change === null ? null : cumulativeChange,
+      status,
+      periodMerges
+    }
+  })
+
+  const display = value =>
+    value === null || value === undefined || value === ''
+      ? '—'
+      : value
+
+  const decimal = (value, digits = 4) =>
+    Number.isFinite(Number(value))
+      ? Number(value).toFixed(digits)
+      : '—'
+
+  const money = value =>
+    Number.isFinite(Number(value))
+      ? Number(value).toLocaleString(undefined, {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 8
+        })
+      : '—'
+
+  const date = value =>
+    value ? formatDate(value) : '—'
+
+  const Metric = ({ label, value }) => (
+    <div className="gx-analytics-metric">
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </div>
+  )
+
+  return (
+    <div className="gx-session-details">
+      <section className="gx-detail-section">
+        <h4>Session overview</h4>
+        <div className="gx-detail-grid">
+          <Metric label="Game session" value={session.game_session_id} />
+          <Metric label="Game status" value={session.game_status} />
+          <Metric label="Final score" value={formatNumber(session.final_score)} />
+          <Metric label="Current score" value={formatNumber(session.current_score)} />
+          <Metric label="Score gas checkpoint" value={formatNumber(session.gas_score_checkpoint)} />
+          <Metric label="Game won" value={session.game_won ? 'Yes' : 'No'} />
+          <Metric label="Started" value={date(session.started_at)} />
+          <Metric label="Completed" value={date(session.completed_at)} />
+          <Metric label="Economy status" value={display(session.economy_status)} />
+          <Metric label="Duration" value={`${formatNumber(session.duration_seconds)} sec`} />
+          <Metric label="Gas issued" value={formatGas(session.gas_issued)} />
+          <Metric label="Gas consumed" value={formatGas(session.gas_consumed)} />
+          <Metric label="Gas remaining" value={formatGas(session.gas_balance)} />
+          <Metric label="Base balance" value={money(session.base_balance)} />
+          <Metric label="Final balance" value={money(session.final_balance)} />
+        </div>
+      </section>
+
+      <section className="gx-detail-section">
+        <h4>Gameplay analytics</h4>
+        <div className="gx-analytics-grid">
+          <Metric label="Recorded moves" value={formatNumber(summary.total_moves || 0)} />
+          <Metric label="Recorded merges" value={formatNumber(summary.total_merges || 0)} />
+          <Metric label="Moves with merges" value={formatNumber(summary.moves_with_merges || 0)} />
+          <Metric label="Merge move rate" value={`${decimal(summary.merge_move_percentage, 2)}%`} />
+          <Metric label="Average merges / move" value={decimal(summary.average_merges_per_move, 3)} />
+        </div>
+
+        <h5>Move-by-move history</h5>
+        {moves.length ? (
+          <div className="gx-table-wrap">
+            <table className="gx-analytics-table">
+              <thead>
+                <tr>
+                  <th>Move</th>
+                  <th>Merges</th>
+                  <th>Period</th>
+                  <th>Recorded at</th>
+                </tr>
+              </thead>
+              <tbody>
+                {moves.map(move => (
+                  <tr key={move.move_sequence}>
+                    <td>{move.move_sequence}</td>
+                    <td>{move.merge_count}</td>
+                    <td>{display(move.period_index)}</td>
+                    <td>{date(move.created_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="gx-empty-analytics">No move-event records exist for this session.</p>
+        )}
+
+        <h5>Merge events</h5>
+        {merges.length ? (
+          <div className="gx-table-wrap">
+            <table className="gx-analytics-table">
+              <thead>
+                <tr>
+                  <th>Merge</th>
+                  <th>Tile</th>
+                  <th>Collatz seed</th>
+                  <th>Odd</th>
+                  <th>Even</th>
+                  <th>Steps</th>
+                  <th>Period</th>
+                </tr>
+              </thead>
+              <tbody>
+                {merges.map(merge => (
+                  <tr key={merge.merge_sequence}>
+                    <td>{merge.merge_sequence}</td>
+                    <td>{formatNumber(merge.merged_tile)}</td>
+                    <td>{formatNumber(merge.collatz_seed)}</td>
+                    <td>{formatNumber(merge.odd_transitions)}</td>
+                    <td>{formatNumber(merge.even_transitions)}</td>
+                    <td>{formatNumber(merge.collatz_steps)}</td>
+                    <td>{display(merge.period_index)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="gx-empty-analytics">No merge-event records exist for this session.</p>
+        )}
+      </section>
+
+      <section className="gx-detail-section">
+        <h4>Economy and Collatz rate analytics</h4>
+        <div className="gx-analytics-grid">
+          <Metric label="Recorded periods" value={formatNumber(periods.length)} />
+          <Metric label="Average rate" value={summary.average_rate_percent === null ? '—' : `${decimal(summary.average_rate_percent, 6)}%`} />
+          <Metric label="Minimum rate" value={summary.minimum_rate_percent === null ? '—' : `${decimal(summary.minimum_rate_percent, 6)}%`} />
+          <Metric label="Maximum rate" value={summary.maximum_rate_percent === null ? '—' : `${decimal(summary.maximum_rate_percent, 6)}%`} />
+          <Metric label="Sum of period balance changes" value={money(summary.total_period_balance_change)} />
+        </div>
+
+        {periodTrail.length > 0 && (
+          <div className="gx-trail-section">
+            <div className="gx-trail-heading">
+              <div>
+                <h5>Session profit / loss trail</h5>
+                <p>Chronological changes across recorded economy periods</p>
+              </div>
+              <div className="gx-trail-legend">
+                <span className="gx-legend-profit">Profit</span>
+                <span className="gx-legend-loss">Loss</span>
+                <span className="gx-legend-neutral">Neutral</span>
+              </div>
+            </div>
+
+            <div className="gx-profit-trail">
+              {periodTrail.map((period, index) => (
+                <article
+                  key={period.period_index}
+                  className={`gx-trail-card gx-trail-${period.status}`}
+                >
+                  <div className="gx-trail-card-top">
+                    <span className="gx-trail-period">
+                      PERIOD {period.period_index}
+                    </span>
+                    <span className={`gx-trail-status gx-status-${period.status}`}>
+                      {period.status === 'profit'
+                        ? 'PROFIT'
+                        : period.status === 'loss'
+                          ? 'LOSS'
+                          : 'NEUTRAL'}
+                    </span>
+                  </div>
+
+                  <strong className="gx-trail-change">
+                    {period.change === null
+                      ? 'Unavailable'
+                      : `${period.change > 0 ? '+' : ''}${money(period.change)}`}
+                  </strong>
+
+                  <div className="gx-trail-cumulative">
+                    Cumulative:{' '}
+                    {period.cumulativeChange === null
+                      ? '—'
+                      : `${period.cumulativeChange > 0 ? '+' : ''}${money(period.cumulativeChange)}`}
+                  </div>
+
+                  <div className="gx-trail-balance">
+                    <span>Before</span>
+                    <strong>{money(period.balance_before)}</strong>
+                    <span>After</span>
+                    <strong>{money(period.balance_after)}</strong>
+                  </div>
+
+                  <div className="gx-trail-activity">
+                    <span>Rate <strong>{decimal(period.rate_percent, 4)}%</strong></span>
+                    <span>Moves <strong>{display(period.move_count)}</strong></span>
+                    <span>Merges <strong>{period.periodMerges}</strong></span>
+                    <span>Merge efficiency <strong>{decimal(period.merge_efficiency, 4)}</strong></span>
+                    <span>Odd transitions <strong>{display(period.odd_transitions)}</strong></span>
+                    <span>Even transitions <strong>{display(period.even_transitions)}</strong></span>
+                  </div>
+
+                  {index < periodTrail.length - 1 && (
+                    <div className="gx-trail-connector" />
+                  )}
+                </article>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {periods.length ? (
+          <div className="gx-table-wrap">
+            <table className="gx-analytics-table">
+              <thead>
+                <tr>
+                  <th>Period</th>
+                  <th>Rate %</th>
+                  <th>Balance before</th>
+                  <th>Balance after</th>
+                  <th>Change</th>
+                  <th>Odd</th>
+                  <th>Even</th>
+                  <th>Steps</th>
+                  <th>Smoothing</th>
+                  <th>Moves</th>
+                  <th>Merge efficiency</th>
+                </tr>
+              </thead>
+              <tbody>
+                {periods.map(period => (
+                  <tr key={period.period_index}>
+                    <td>{period.period_index}</td>
+                    <td>{decimal(period.rate_percent, 6)}</td>
+                    <td>{money(period.balance_before)}</td>
+                    <td>{money(period.balance_after)}</td>
+                    <td>{money(
+                      Number(period.balance_after) - Number(period.balance_before)
+                    )}</td>
+                    <td>{display(period.odd_transitions)}</td>
+                    <td>{display(period.even_transitions)}</td>
+                    <td>{display(period.collatz_steps)}</td>
+                    <td>{decimal(period.smoothing_factor, 6)}</td>
+                    <td>{display(period.move_count)}</td>
+                    <td>{decimal(period.merge_efficiency, 6)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="gx-empty-analytics">No economy rate periods are recorded for this session.</p>
+        )}
+      </section>
+
+      <section className="gx-detail-section">
+        <h4>Provably-fair audit records</h4>
+        {fairness ? (
+          <>
+            <div className="gx-detail-grid">
+              <Metric label="Commitment status" value={display(fairness.status)} />
+              <Metric label="Selected position" value={display(fairness.trading_position)} />
+              <Metric label="Client seed" value={display(fairness.client_seed)} />
+              <Metric label="Server seed hash" value={display(fairness.server_seed_hash)} />
+              <Metric label="Commitment created" value={date(fairness.created_at)} />
+              <Metric label="Locked at" value={date(fairness.locked_at)} />
+              <Metric label="Revealed at" value={date(fairness.revealed_at)} />
+            </div>
+
+            <h5>Fairness period audit trail</h5>
+            {fairnessPeriods.length ? (
+              <div className="gx-table-wrap">
+                <table className="gx-analytics-table">
+                  <thead>
+                    <tr>
+                      <th>Period</th>
+                      <th>Nonce</th>
+                      <th>Risk %</th>
+                      <th>Outcome</th>
+                      <th>Position</th>
+                      <th>Random byte</th>
+                      <th>Events</th>
+                      <th>Rate %</th>
+                      <th>Event digest</th>
+                      <th>HMAC digest</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {fairnessPeriods.map(period => (
+                      <tr key={period.period_index}>
+                        <td>{period.period_index}</td>
+                        <td>{display(period.nonce)}</td>
+                        <td>{decimal(period.risk_percent, 2)}</td>
+                        <td>{display(period.outcome)}</td>
+                        <td>{display(period.player_position)}</td>
+                        <td>{display(period.random_byte)}</td>
+                        <td>{display(period.event_count)}</td>
+                        <td>{decimal(period.rate_percent, 6)}</td>
+                        <td className="gx-hash-cell" title={period.event_digest || ''}>
+                          {display(period.event_digest)}
+                        </td>
+                        <td className="gx-hash-cell" title={period.hmac_digest || ''}>
+                          {display(period.hmac_digest)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="gx-empty-analytics">No fairness period records exist for this session.</p>
+            )}
+          </>
+        ) : (
+          <p className="gx-empty-analytics">No provably-fair session record was found.</p>
+        )}
+
+        <p className="gx-audit-note">
+          These are recorded audit values from the database. Their display does not
+          independently verify the commitment, event digest, HMAC, or game outcome.
+        </p>
+      </section>
+    </div>
+  )
+}
+
+export default function GameExplorer() {
+  const [overview, setOverview] = useState(null)
+  const [sessions, setSessions] = useState([])
+  const [pagination, setPagination] = useState({
+    page: 1,
+    limit: 10,
+    total: 0,
+    totalPages: 0
+  })
+  const [page, setPage] = useState(1)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [expandedId, setExpandedId] = useState(null)
+  const [detail, setDetail] = useState(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [detailError, setDetailError] = useState('')
+
+  const loadExplorer = useCallback(async (requestedPage = 1) => {
+    setLoading(true)
+    setError('')
+
+    try {
+      const [overviewData, historyData] = await Promise.all([
+        getGameExplorerOverview(),
+        getGameExplorerHistory(requestedPage, 10)
+      ])
+
+      setOverview(overviewData)
+      setSessions(historyData.sessions || [])
+      setPagination(historyData.pagination || {
+        page: requestedPage,
+        limit: 10,
+        total: 0,
+        totalPages: 0
+      })
+      setPage(requestedPage)
+    } catch (err) {
+      setError(err.message || 'Could not load Game Explorer.')
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    loadExplorer(1)
+  }, [loadExplorer])
+
+  async function toggleDetails(sessionId) {
+    if (expandedId === sessionId) {
+      setExpandedId(null)
+      setDetail(null)
+      setDetailError('')
+      return
+    }
+
+    setExpandedId(sessionId)
+    setDetail(null)
+    setDetailError('')
+    setDetailLoading(true)
+
+    try {
+      const response = await getGameExplorerSession(sessionId)
+      setDetail(response.session)
+    } catch (err) {
+      setDetailError(err.message || 'Could not load session details.')
+    } finally {
+      setDetailLoading(false)
+    }
+  }
+
+  const games = overview?.games || {}
+  const gas = overview?.gas || {}
+  const stats = overview?.player?.stats || {}
+
+  const totalGames = number(games.total_games)
+  const wins = number(games.games_won)
+  const bestScore = Math.max(
+    number(games.best_final_score),
+    number(games.best_current_score)
+  )
+
+  const carriedInEstimate = Math.max(
+    0,
+    number(gas.gasIssued) +
+      number(gas.gasConsumed) +
+      number(gas.storedGasBalance) -
+      number(gas.gasIssued) -
+      number(gas.gasConsumed) -
+      number(gas.storedGasBalance)
+  )
+
+  return (
+    <section className="game-explorer">
+      <div className="gx-header">
+        <div>
+          <span className="gx-eyebrow">PLAYER ANALYTICS</span>
+          <h2>Game Explorer</h2>
+          <p>Your gameplay history and gas activity in one place.</p>
+        </div>
+
+        <button
+          type="button"
+          className="gx-refresh"
+          onClick={() => loadExplorer(page)}
+          disabled={loading}
+        >
+          {loading ? 'Loading...' : '↻ Refresh'}
+        </button>
+      </div>
+
+      {error && (
+        <div className="gx-error">
+          <span>{error}</span>
+          <button type="button" onClick={() => loadExplorer(page)}>
+            Try again
+          </button>
+        </div>
+      )}
+
+      {loading && !overview ? (
+        <div className="gx-loading">Loading your game analytics...</div>
+      ) : overview ? (
+        <>
+          <div className="gx-section-heading">
+            <h3>Performance overview</h3>
+            <span>Personal account statistics</span>
+          </div>
+
+          <div className="gx-stats-grid">
+            <StatCard
+              label="Total games"
+              value={formatNumber(totalGames)}
+              detail={`${formatNumber(games.completed_games)} completed`}
+            />
+            <StatCard
+              label="Games won"
+              value={formatNumber(wins)}
+              detail={`${formatNumber(games.unfinished_games)} unfinished`}
+            />
+            <StatCard
+              label="Best score"
+              value={formatNumber(bestScore)}
+              detail={`Player high score: ${formatNumber(stats.high_score)}`}
+            />
+            <StatCard
+              label="Player level"
+              value={formatNumber(stats.level)}
+              detail={`${formatNumber(stats.xp)} XP`}
+            />
+          </div>
+
+          <div className="gx-section-heading">
+            <h3>Gas accounting</h3>
+            <span>Gas units across your recorded sessions</span>
+          </div>
+
+          <div className="gx-gas-panel">
+            <div className="gx-gas-grid">
+              <GasValue label="Paid gas" value={gas.paidGas} />
+              <GasValue label="Gas issued" value={gas.gasIssued} />
+              <GasValue label="Gas consumed" value={gas.gasConsumed} />
+              <GasValue
+                label="Stored gas balance"
+                value={gas.storedGasBalance}
+              />
+              <GasValue
+                label="Purchase transactions"
+                value={gas.paidGasPurchases}
+              />
+              <GasValue
+                label="Economy sessions"
+                value={overview.economy?.sessions}
+              />
+            </div>
+
+            <p className="gx-accounting-note">
+              {gas.accountingNote}
+            </p>
+          </div>
+
+          <div className="gx-section-heading gx-history-heading">
+            <div>
+              <h3>Game history</h3>
+              <span>
+                {formatNumber(pagination.total)} recorded game sessions
+              </span>
+            </div>
+            <span className="gx-page-label">
+              Page {pagination.page} of {Math.max(1, pagination.totalPages)}
+            </span>
+          </div>
+
+          {sessions.length === 0 ? (
+            <div className="gx-empty">
+              <strong>No game sessions yet</strong>
+              <p>Your recorded games will appear here.</p>
+            </div>
+          ) : (
+            <div className="gx-history-list">
+              {sessions.map(session => {
+                const isExpanded =
+                  expandedId === session.game_session_id
+
+                return (
+                  <article
+                    className={`gx-session-card ${isExpanded ? 'gx-expanded' : ''}`}
+                    key={session.game_session_id}
+                  >
+                    <button
+                      type="button"
+                      className="gx-session-toggle"
+                      onClick={() => toggleDetails(session.game_session_id)}
+                      aria-expanded={isExpanded}
+                    >
+                      <div className="gx-session-main">
+                        <strong>
+                          Score: {formatNumber(
+                            session.final_score || session.current_score
+                          )}
+                        </strong>
+                        <span>{formatDate(session.started_at)}</span>
+                      </div>
+
+                      <div className="gx-session-meta">
+                        <span className={`gx-status gx-${session.game_status}`}>
+                          {session.game_status}
+                        </span>
+                        <span>
+                          Gas: {formatGas(session.gas_consumed)}
+                        </span>
+                        <span>
+                          {formatDuration(session.duration_seconds)}
+                        </span>
+                        <span className="gx-chevron">
+                          {isExpanded ? '−' : '+'}
+                        </span>
+                      </div>
+                    </button>
+
+                    {isExpanded && (
+                      <div className="gx-expanded-content">
+                        {detailLoading ? (
+                          <p className="gx-loading">
+                            Loading session details...
+                          </p>
+                        ) : detailError ? (
+                          <div className="gx-error">
+                            {detailError}
+                            <button
+                              type="button"
+                              onClick={() => toggleDetails(session.game_session_id)}
+                            >
+                              Retry
+                            </button>
+                          </div>
+                        ) : detail ? (
+                          <SessionDetails session={detail} />
+                        ) : null}
+                      </div>
+                    )}
+                  </article>
+                )
+              })}
+            </div>
+          )}
+
+          <div className="gx-pagination">
+            <button
+              type="button"
+              onClick={() => loadExplorer(page - 1)}
+              disabled={loading || page <= 1}
+            >
+              ← Previous
+            </button>
+            <span>
+              {page} / {Math.max(1, pagination.totalPages)}
+            </span>
+            <button
+              type="button"
+              onClick={() => loadExplorer(page + 1)}
+              disabled={loading || page >= pagination.totalPages}
+            >
+              Next →
+            </button>
+          </div>
+        </>
+      ) : null}
+    </section>
+  )
+}
