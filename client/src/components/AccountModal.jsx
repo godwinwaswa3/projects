@@ -55,12 +55,14 @@ export default function AccountModal({
     setLoading(true)
     setError('')
 
+    const request = signout()
+    clearAuthSession()
+    onSignedOut()
+
     try {
-      await signout()
-      clearAuthSession()
-      onSignedOut()
+      await request
     } catch (err) {
-      setError(err.message || 'Unable to sign out')
+      setError(err.message || 'Signed out locally; server signout failed')
     } finally {
       setLoading(false)
     }

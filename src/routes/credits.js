@@ -1,8 +1,10 @@
+const { createCommitment, lockCommitment, revealServerSeed } = require('../services/provably-fair');
 const http = require('http');
 const crypto = require('crypto');
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const pool = require('../db');
+const { processCollatzPeriods } = require('../services/collatz-engine');
 
 const router = express.Router();
 
@@ -695,17 +697,20 @@ router.get('/game/current', async (req, res) => {
     const [sessions] = await pool.execute(
       `SELECT
          g.id AS gameSessionId,
+         g.trading_position AS tradingPosition,
          e.id AS economySessionId,
          g.board_state AS boardState,
          g.current_score AS currentScore,
          g.game_won AS gameWon,
-         g.game_over AS gameOver
+         g.game_over AS gameOver,
+         e.collatz_max_rate AS riskPercent
        FROM game_sessions g
        INNER JOIN economy_sessions e
          ON e.game_session_id = g.id
         AND e.player_id = g.player_id
        WHERE g.player_id = ?
          AND g.completed_at IS NULL
+         AND g.trading_position IS NOT NULL
          AND (e.status = 'active' OR g.game_over = 1)
        ORDER BY g.started_at DESC, g.id DESC, e.id DESC
        LIMIT 1`,
@@ -736,6 +741,8 @@ router.get('/game/current', async (req, res) => {
       session: {
         sessionId: sessions[0].gameSessionId,
         gameSessionId: sessions[0].gameSessionId,
+        tradingPosition: sessions[0].tradingPosition,
+        riskPercent: Number(sessions[0].riskPercent || 12),
         economySessionId: sessions[0].economySessionId,
         board: savedBoard,
         score: Number(sessions[0].currentScore || 0),
@@ -915,6 +922,7 @@ router.post('/game/start', async (req, res) => {
     const [existingSessions] = await conn.execute(
       `SELECT
          g.id AS game_session_id,
+         g.trading_position,
          e.id AS economy_session_id,
          e.status,
          e.gas_balance,
@@ -923,13 +931,15 @@ router.post('/game/start', async (req, res) => {
          e.expires_at,
          e.interest_rate,
          e.compound_seconds,
-         e.plot_interval_seconds
+         e.plot_interval_seconds,
+         e.collatz_max_rate AS risk_percent
        FROM game_sessions g
        INNER JOIN economy_sessions e
          ON e.game_session_id = g.id
         AND e.player_id = g.player_id
        WHERE g.player_id = ?
          AND g.completed_at IS NULL
+         AND g.trading_position IS NOT NULL
          AND (e.status = 'active' OR g.game_over = 1)
        ORDER BY g.started_at DESC, g.id DESC, e.id DESC
        LIMIT 1
@@ -951,6 +961,8 @@ router.post('/game/start', async (req, res) => {
         message: 'Existing game session restored',
         sessionId: existing.game_session_id,
         gameSessionId: existing.game_session_id,
+        tradingPosition: existing.trading_position,
+        riskPercent: Number(existing.risk_percent || 12),
         economySessionId: Number(existing.economy_session_id),
         gasPurchased: 0,
         gasCarriedForward: 0,
@@ -968,14 +980,47 @@ router.post('/game/start', async (req, res) => {
             interestRate: Number(existing.interest_rate),
             compoundSeconds: Number(existing.compound_seconds),
             plotIntervalSeconds: Number(existing.plot_interval_seconds),
-            durationSeconds: Number(existing.duration_seconds || 0)
+            durationSeconds: Number(existing.duration_seconds || 0),
+            riskPercent: Number(existing.risk_percent || 12)
           }
         }
       });
     }
 
-    // 3. Validate the requested wallet allocation.
+    // 3. Validate the immutable ODD/EVEN trading position.
+    const tradingPosition = String(req.body?.tradingPosition || '').toLowerCase();
+
+    if (!['odd', 'even'].includes(tradingPosition)) {
+      await conn.rollback();
+      return res.status(400).json({
+        success: false,
+        message: 'Choose either ODD or EVEN before starting.'
+      });
+    }
+
+    const riskPercent = Number(req.body?.riskPercent ?? 12);
+
+    if (!Number.isInteger(riskPercent) || riskPercent < 1 || riskPercent > 100) {
+      await conn.rollback();
+      return res.status(400).json({
+        success: false,
+        message: 'Risk must be a whole number between 1 and 100.'
+      });
+    }
+
+    // 4. Validate the requested wallet allocation.
     const initialAmount = String(req.body?.initialAmount ?? '').trim();
+    const walletId = String(
+      req.body?.wallet_id ?? req.body?.walletId ?? ''
+    ).trim();
+
+    if (!walletId) {
+      await conn.rollback();
+      return res.status(400).json({
+        success: false,
+        message: 'Select a wallet before starting the economy session.'
+      });
+    }
 
     if (
       !/^(?:0|[1-9]\d{0,15})(?:\.\d{1,2})?$/.test(initialAmount) ||
@@ -989,42 +1034,19 @@ router.post('/game/start', async (req, res) => {
       });
     }
 
-    // 4. Load authoritative economy configuration.
-    const [configs] = await conn.execute(
-      `SELECT
-         initial_balance,
-         interest_rate,
-         compound_seconds,
-         plot_interval_seconds
-       FROM economy_config
-       WHERE id = 1
-       LIMIT 1`
-    );
-
-    if (!configs.length) {
-      throw new Error('Economy configuration not found');
-    }
-
-    const config = configs[0];
-
-    // The wallet allocation, not the default config amount,
-    // becomes the economy session's starting balance.
+    // 4. The selected wallet allocation is the session's
+    // authoritative starting balance. No global economy config.
     const baseBalance = Number(initialAmount);
-    const interestRate = Number(config.interest_rate);
-    const compoundSeconds = Number(config.compound_seconds);
-    const plotIntervalSeconds = Number(config.plot_interval_seconds);
 
-    if (
-      !Number.isFinite(baseBalance) ||
-      baseBalance < 0 ||
-      !Number.isFinite(interestRate) ||
-      interestRate < 0 ||
-      !Number.isInteger(compoundSeconds) ||
-      compoundSeconds <= 0 ||
-      !Number.isInteger(plotIntervalSeconds) ||
-      plotIntervalSeconds <= 0
-    ) {
-      throw new Error('Invalid economy configuration');
+    // These legacy session fields remain populated for schema/API
+    // compatibility. Game-linked Collatz uses its own 5-second
+    // gameplay-driven periods and collatz_max_rate below.
+    const interestRate = 1;
+    const compoundSeconds = 5;
+    const plotIntervalSeconds = 5;
+
+    if (!Number.isFinite(baseBalance) || baseBalance <= 0) {
+      throw new Error('Invalid wallet allocation amount');
     }
 
     // 4. Purchase starting gas only when at least 10 credits exist.
@@ -1063,14 +1085,18 @@ router.post('/game/start', async (req, res) => {
          id,
          status,
          gas_balance,
-         GREATEST(
-           0,
-           TIMESTAMPDIFF(
-             SECOND,
-             COALESCE(last_gas_update, started_at),
-             LEAST(NOW(6), expires_at)
-           )
-         ) AS elapsed_seconds
+         CASE
+           WHEN status = 'active' THEN
+             GREATEST(
+               0,
+               TIMESTAMPDIFF(
+                 SECOND,
+                 COALESCE(last_gas_update, started_at),
+                 LEAST(NOW(6), expires_at)
+               )
+             )
+           ELSE 0
+         END AS elapsed_seconds
        FROM economy_sessions
        WHERE player_id = ?
          AND status IN ('active', 'settled')
@@ -1116,27 +1142,23 @@ router.post('/game/start', async (req, res) => {
     // New session receives purchased gas plus carried-forward gas.
     const gasAmount = purchasedGasAmount + carriedGas;
 
-    // 6. Allocate real wallet funds to this new game.
-    // The player row is already locked and existing sessions were
-    // checked above, so restoration cannot cause a second debit.
-
-    await conn.execute(
-      `INSERT IGNORE INTO player_wallets
-       (id, player_id, balance, currency)
-       VALUES (?, ?, 0.00, 'KES')`,
-      [crypto.randomUUID(), playerId]
-    );
-
+    // 6. Allocate funds from the exact wallet selected by the player.
     const [wallets] = await conn.execute(
-      `SELECT id, balance, currency
+      `SELECT id, balance, currency, wallet_type, status
        FROM player_wallets
-       WHERE player_id = ?
+       WHERE id = ?
+         AND player_id = ?
+         AND status = 'active'
        FOR UPDATE`,
-      [playerId]
+      [walletId, playerId]
     );
 
     if (!wallets.length) {
-      throw new Error('Player wallet could not be created');
+      await conn.rollback();
+      return res.status(400).json({
+        success: false,
+        message: 'Selected wallet was not found or is inactive.'
+      });
     }
 
     const wallet = wallets[0];
@@ -1222,17 +1244,36 @@ router.post('/game/start', async (req, res) => {
       ]
     );
 
-    // 7. Create unique game session.
+    // 7. Lock the previously committed fairness seed to this game.
+    const commitmentId = req.body.commitmentId;
+    const clientSeed = req.body.clientSeed;
+
+    if (!commitmentId || !clientSeed) {
+      throw new Error('A fairness commitment and client seed are required');
+    }
+
+    await lockCommitment(conn, {
+      commitmentId,
+      playerId,
+      gameSessionId,
+      clientSeed,
+      tradingPosition
+    });
+
+    // 8. Create unique game session.
     await conn.execute(
-      `INSERT INTO game_sessions (id, player_id)
-       VALUES (?, ?)`,
-      [gameSessionId, playerId]
+      `INSERT INTO game_sessions (
+         id, player_id, trading_position
+       )
+       VALUES (?, ?, ?)`,
+      [gameSessionId, playerId, tradingPosition]
     );
 
     // 7. Create its independent economy session.
     const [economyResult] = await conn.execute(
       `INSERT INTO economy_sessions (
          player_id,
+         wallet_id,
          game_session_id,
          started_at,
          expires_at,
@@ -1255,6 +1296,7 @@ router.post('/game/start', async (req, res) => {
        VALUES (
          ?,
          ?,
+         ?,
          NOW(6),
          TIMESTAMPADD(SECOND, ?, NOW(6)),
          ?,
@@ -1269,12 +1311,13 @@ router.post('/game/start', async (req, res) => {
          'active',
          'collatz',
          0.50000000,
-         12.00000000,
+         ?,
          0.30000000,
          6.25000000
        )`,
       [
         playerId,
+        wallet.id,
         gameSessionId,
         gasAmount,
         baseBalance,
@@ -1283,7 +1326,8 @@ router.post('/game/start', async (req, res) => {
         plotIntervalSeconds,
         gasAmount,
         purchasedGasAmount,
-        gasAmount
+        gasAmount,
+        riskPercent
       ]
     );
 
@@ -1317,6 +1361,7 @@ router.post('/game/start', async (req, res) => {
       sessionId: gameSessionId,
       gameSessionId,
       economySessionId,
+      riskPercent,
       gasPurchased: purchasedGasAmount,
       gasCarriedForward: carriedGas,
       gasBalance: gasAmount,
@@ -1338,7 +1383,8 @@ router.post('/game/start', async (req, res) => {
           interestRate,
           compoundSeconds,
           plotIntervalSeconds,
-          durationSeconds: gasAmount
+          durationSeconds: gasAmount,
+          riskPercent
         }
       }
     });
@@ -1559,21 +1605,48 @@ router.post('/game/score-gas', async (req, res) => {
       [economy.id, playerId, sessionId]
     );
 
-    const elapsedSeconds = Number(elapsedRows[0].elapsedSeconds);
+    const elapsedSeconds = Math.max(
+      0,
+      Number(elapsedRows[0]?.elapsedSeconds || 0)
+    );
 
-    const oldGasBalance = Number(economy.gas_balance);
+    const oldGasBalance = Math.max(
+      0,
+      Number(economy.gas_balance || 0)
+    );
+
     const consumed = Math.min(oldGasBalance, elapsedSeconds);
     const remainingGas = oldGasBalance - consumed;
     const updatedGasBalance = remainingGas + earnedGas;
 
+    const totalConsumed =
+      Number(economy.gas_consumed || 0) + consumed;
+
+    // Process all Collatz periods funded by the gas being consumed.
+    // The economy row is already locked by this transaction.
+    await processCollatzPeriods(
+      conn,
+      economy,
+      totalConsumed
+    );
+
     // 6. Extend this economy session only.
+    // Preserve fractional elapsed time while gas remains.
+    // If gas was exhausted, restart its clock from now.
     await conn.execute(
       `UPDATE economy_sessions
-       SET gas_consumed = gas_consumed + ?,
-           gas_purchased = gas_purchased + ?,
+       SET gas_consumed = COALESCE(gas_consumed, 0) + ?,
+           gas_purchased = COALESCE(gas_purchased, 0) + ?,
            gas_balance = ?,
-           last_gas_update = NOW(6),
-           duration_seconds = duration_seconds + ?,
+           last_gas_update = CASE
+             WHEN ? > 0 THEN TIMESTAMPADD(
+               SECOND,
+               ?,
+               COALESCE(last_gas_update, started_at)
+             )
+             ELSE NOW(6)
+           END,
+           duration_seconds = COALESCE(duration_seconds, 0) + ?,
            expires_at = TIMESTAMPADD(
              SECOND,
              ?,
@@ -1587,6 +1660,8 @@ router.post('/game/score-gas', async (req, res) => {
         consumed,
         earnedGas,
         updatedGasBalance,
+        remainingGas,
+        consumed,
         earnedGas,
         earnedGas,
         economy.id,
@@ -1721,11 +1796,38 @@ router.post('/score-bonus', async (req, res) => {
     // 2. Prevent repeated claims.
 
     if (Number(session.reward_claimed) === 1) {
-      await conn.rollback();
+      const [returns] = await conn.execute(
+        `SELECT wt.amount, pw.balance AS wallet_balance
+         FROM wallet_transactions wt
+         INNER JOIN player_wallets pw ON pw.id = wt.wallet_id
+         WHERE wt.transaction_type = 'economy_return'
+           AND wt.reference_id = ?
+           AND wt.status = 'completed'
+         LIMIT 1`,
+        [sessionId]
+      );
+
+      const [playerRows] = await conn.execute(
+        'SELECT credits FROM players WHERE id = ?',
+        [playerId]
+      );
+
+      await conn.commit();
+
+      if (returns.length) {
+        return res.json({
+          success: true,
+          alreadyCompleted: true,
+          sessionId,
+          credits: Number(playerRows[0].credits),
+          economyReturn: Number(returns[0].amount),
+          walletBalance: Number(returns[0].wallet_balance)
+        });
+      }
 
       return res.status(409).json({
         success: false,
-        message: 'Reward already claimed for this game'
+        message: 'Reward already claimed, but its economy return is missing.'
       });
     }
 
@@ -1792,9 +1894,173 @@ router.post('/score-bonus', async (req, res) => {
       );
     }
 
-    // 6. Commit everything together.
 
+    // 6. Settle the linked economy and return its balance atomically.
+
+    const [economyRows] = await conn.execute(
+      `SELECT *
+       FROM economy_sessions
+       WHERE game_session_id = ?
+         AND player_id = ?
+       FOR UPDATE`,
+      [sessionId, playerId]
+    );
+
+    if (!economyRows.length) {
+      throw new Error('Linked economy session not found.');
+    }
+
+    const economy = economyRows[0];
+
+    if (economy.status !== 'active') {
+      throw new Error('Linked economy session is not active.');
+    }
+
+    const [elapsedRows] = await conn.execute(
+      `SELECT GREATEST(
+         0,
+         TIMESTAMPDIFF(
+           SECOND,
+           COALESCE(last_gas_update, started_at),
+           LEAST(NOW(6), expires_at)
+         )
+       ) AS elapsed_seconds
+       FROM economy_sessions
+       WHERE id = ?`,
+      [economy.id]
+    );
+
+    const elapsedSinceUpdate = Math.max(
+      0,
+      Number(elapsedRows[0]?.elapsed_seconds || 0)
+    );
+
+    const gasBefore = Math.max(0, Number(economy.gas_balance || 0));
+    const consumedNow = Math.min(gasBefore, elapsedSinceUpdate);
+    const remainingGas = Math.max(0, gasBefore - consumedNow);
+    const totalConsumed = Math.max(
+      0,
+      Number(economy.gas_consumed || 0) + consumedNow
+    );
+
+    const result = await processCollatzPeriods(
+      conn,
+      economy,
+      totalConsumed
+    );
+
+    const finalBalance = Number(result.balance);
+
+    if (!Number.isFinite(finalBalance) || finalBalance < 0) {
+      throw new Error('Invalid final economy balance.');
+    }
+
+    const economyReturn = finalBalance.toFixed(2);
+
+    await conn.execute(
+      `INSERT INTO economy_snapshots (
+         session_id, elapsed_seconds, amount
+       )
+       VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE amount = VALUES(amount)`,
+      [economy.id, totalConsumed, finalBalance]
+    );
+
+    await conn.execute(
+      `UPDATE economy_sessions
+       SET status = 'settled',
+           final_balance = ?,
+           gas_consumed = ?,
+           gas_balance = ?,
+           last_gas_update = LEAST(NOW(6), expires_at),
+           ended_at = NOW(6)
+       WHERE id = ?
+         AND status = 'active'`,
+      [finalBalance, totalConsumed, remainingGas, economy.id]
+    );
+
+    if (!economy.wallet_id) {
+      throw new Error('Economy session has no linked wallet.');
+    }
+
+    const [walletRows] = await conn.execute(
+      `SELECT id, balance
+       FROM player_wallets
+       WHERE id = ?
+         AND player_id = ?
+         AND status = 'active'
+       FOR UPDATE`,
+      [economy.wallet_id, playerId]
+    );
+
+    if (!walletRows.length) {
+      throw new Error('Linked economy wallet not found or inactive.');
+    }
+
+    const wallet = walletRows[0];
+
+    const [balanceRows] = await conn.execute(
+      `SELECT CAST(balance + ? AS DECIMAL(18,2)) AS balance_after
+       FROM player_wallets
+       WHERE id = ?`,
+      [economyReturn, wallet.id]
+    );
+
+    const balanceBefore = wallet.balance;
+    const balanceAfter = balanceRows[0].balance_after;
+
+    await conn.execute(
+      `INSERT INTO wallet_transactions (
+         id, wallet_id, transaction_type, amount,
+         balance_before, balance_after, reference_id,
+         description, status
+       )
+       VALUES (?, ?, 'economy_return', ?, ?, ?, ?, ?, 'completed')`,
+      [
+        crypto.randomUUID(),
+        wallet.id,
+        economyReturn,
+        balanceBefore,
+        balanceAfter,
+        sessionId,
+        'Final compounded balance returned from completed game economy'
+      ]
+    );
+
+    await conn.execute(
+      'UPDATE player_wallets SET balance = ? WHERE id = ?',
+      [balanceAfter, wallet.id]
+    );
+
+    const walletBalance = Number(balanceAfter);
+
+
+    // 6. Commit the economy settlement and wallet return first.
     await conn.commit();
+
+    // 7. Reveal the provably-fair seed only after settlement succeeds.
+    let seedRevealed = false;
+
+    try {
+      if (!economy.game_session_id) {
+        throw new Error('Missing linked game session ID.');
+      }
+
+      await conn.beginTransaction();
+
+      await revealServerSeed(conn, economy.game_session_id);
+
+      await conn.commit();
+      seedRevealed = true;
+    } catch (revealError) {
+      await conn.rollback();
+
+      console.error(
+        'Post-settlement seed revelation failed:',
+        economy.game_session_id,
+        revealError
+      );
+    }
 
     return res.json({
       success: true,
@@ -1802,7 +2068,10 @@ router.post('/score-bonus', async (req, res) => {
       sessionId,
       score,
       bonus,
-      credits: newCredits
+      credits: newCredits,
+      economyReturn: Number(economyReturn),
+      walletBalance,
+      seedRevealed
     });
 
   } catch (err) {
@@ -1818,6 +2087,479 @@ router.post('/score-bonus', async (req, res) => {
 
   } finally {
     conn.release();
+  }
+});
+
+
+// =====================================================
+// RECORD ACTUAL 2048 MERGE EVENTS FOR ODD/EVEN TRADING
+// =====================================================
+
+router.post('/game/merge-events', async (req, res) => {
+  const playerId = req.playerId;
+  const { sessionId, eventId, mergedTile } = req.body || {};
+
+  if (!playerId) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication required'
+    });
+  }
+
+  const validEventId =
+    typeof eventId === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(eventId);
+
+  if (
+    typeof sessionId !== 'string' ||
+    !sessionId ||
+    !validEventId ||
+    !Number.isSafeInteger(mergedTile) ||
+    mergedTile < 2 ||
+    mergedTile > 2 ** 30 ||
+    !Number.isInteger(Math.log2(mergedTile))
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid merge event'
+    });
+  }
+
+  const conn = await pool.getConnection();
+
+  try {
+    await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+    await conn.beginTransaction();
+
+    const [games] = await conn.execute(
+      `SELECT id, trading_position, completed_at
+       FROM game_sessions
+       WHERE id = ? AND player_id = ?
+       FOR UPDATE`,
+      [sessionId, playerId]
+    );
+
+    if (!games.length) {
+      await conn.rollback();
+      return res.status(404).json({
+        success: false,
+        message: 'Game session not found'
+      });
+    }
+
+    const game = games[0];
+
+    if (game.completed_at || !game.trading_position) {
+      await conn.rollback();
+      return res.status(409).json({
+        success: false,
+        message: 'Game is completed or has no trading position'
+      });
+    }
+
+    const [existing] = await conn.execute(
+      `SELECT merge_sequence, merged_tile, collatz_seed,
+              odd_transitions, even_transitions, collatz_steps
+       FROM game_merge_events
+       WHERE game_session_id = ? AND event_id = ?
+       LIMIT 1`,
+      [sessionId, eventId]
+    );
+
+    if (existing.length) {
+      const saved = existing[0];
+
+      if (Number(saved.merged_tile) !== mergedTile) {
+        await conn.rollback();
+        return res.status(409).json({
+          success: false,
+          message: 'Event ID already belongs to a different merge'
+        });
+      }
+
+      await conn.commit();
+
+      return res.json({
+        success: true,
+        duplicate: true,
+        position: game.trading_position,
+        event: {
+          mergeSequence: Number(saved.merge_sequence),
+          mergedTile: Number(saved.merged_tile),
+          seed: String(saved.collatz_seed),
+          oddTransitions: Number(saved.odd_transitions),
+          evenTransitions: Number(saved.even_transitions),
+          collatzSteps: Number(saved.collatz_steps)
+        }
+      });
+    }
+
+    const [sequenceRows] = await conn.execute(
+      `SELECT COALESCE(MAX(merge_sequence), 0) + 1 AS next_sequence
+       FROM game_merge_events
+       WHERE game_session_id = ?`,
+      [sessionId]
+    );
+
+    const mergeSequence = Number(sequenceRows[0].next_sequence);
+
+    const {
+      calculateMergeTrajectory
+    } = require('../services/game-merge-trading');
+
+    // Every new ODD/EVEN merge uses accelerated Collatz transitions:
+    // odd: n = (3n + 1) / 2
+    // even: n = n / 2
+    const trajectory = calculateMergeTrajectory(
+      mergedTile,
+      mergeSequence
+    );
+
+    // Lock the linked economy session, using the same lock as the gas worker.
+    const [economyRows] = await conn.execute(
+      `SELECT *
+         FROM economy_sessions
+        WHERE game_session_id = ?
+          AND player_id = ?
+          AND status = 'active'
+          AND interest_mode = 'collatz'
+        ORDER BY id DESC
+        LIMIT 1
+        FOR UPDATE`,
+      [sessionId, playerId]
+    );
+
+    if (!economyRows.length) {
+      await conn.rollback();
+      return res.status(409).json({
+        success: false,
+        message: 'No active Collatz economy session exists for this game'
+      });
+    }
+
+    const economy = economyRows[0];
+
+    // Find the next period that has not already been compounded.
+    const [periodRows] = await conn.execute(
+      `SELECT COALESCE(MAX(period_index), 0) AS latest_period
+         FROM economy_rate_periods
+        WHERE session_id = ?`,
+      [economy.id]
+    );
+
+    const latestPeriod = Number(periodRows[0].latest_period || 0);
+    const gasBalance = Number(economy.gas_balance || 0);
+    let periodIndex;
+
+    if (gasBalance > 0) {
+      const [elapsedRows] = await conn.execute(
+        `SELECT GREATEST(
+            0,
+            TIMESTAMPDIFF(
+              SECOND,
+              COALESCE(last_gas_update, started_at),
+              LEAST(NOW(6), COALESCE(expires_at, NOW(6)))
+            )
+         ) AS elapsed_seconds
+         FROM economy_sessions
+         WHERE id = ?`,
+        [economy.id]
+      );
+
+      const elapsed = Math.min(
+        gasBalance,
+        Math.max(0, Number(elapsedRows[0]?.elapsed_seconds || 0))
+      );
+
+      const effectiveRuntime =
+        Number(economy.gas_consumed || 0) + elapsed;
+
+      periodIndex = Math.max(
+        latestPeriod + 1,
+        Math.floor(effectiveRuntime / 5) + 1
+      );
+    } else {
+      // No gas means the engine clock is paused.
+      periodIndex = latestPeriod + 1;
+    }
+
+    await conn.execute(
+      `INSERT INTO game_merge_events (
+         game_session_id, event_id, merge_sequence,
+         merged_tile, collatz_seed, odd_transitions,
+         even_transitions, collatz_steps, period_index
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        sessionId,
+        eventId,
+        mergeSequence,
+        mergedTile,
+        trajectory.seed,
+        trajectory.oddTransitions,
+        trajectory.evenTransitions,
+        trajectory.collatzSteps,
+        periodIndex
+      ]
+    );
+
+    await conn.commit();
+
+    return res.status(201).json({
+      success: true,
+      duplicate: false,
+      position: game.trading_position,
+      event: {
+        mergeSequence,
+        mergedTile,
+        seed: trajectory.seed,
+        oddTransitions: trajectory.oddTransitions,
+        evenTransitions: trajectory.evenTransitions,
+        collatzSteps: trajectory.collatzSteps,
+        periodIndex
+      }
+    });
+
+  } catch (err) {
+    await conn.rollback();
+    console.error('Merge event recording error:', err);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Could not record merge event'
+    });
+
+  } finally {
+    conn.release();
+  }
+});
+
+
+
+
+// Record every successful board move for gameplay-driven rate smoothing.
+router.post('/game/move-events', async (req, res) => {
+  let conn;
+
+  try {
+    const playerId =
+      req.playerId ||
+      req.user?.playerId ||
+      req.user?.id ||
+      req.auth?.playerId ||
+      req.player?.id;
+
+    const { sessionId, eventId, mergeCount } = req.body || {};
+
+    if (!playerId || !sessionId || !eventId ||
+        !Number.isInteger(mergeCount) || mergeCount < 0 || mergeCount > 64) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid move-event payload'
+      });
+    }
+
+    const uuidPattern =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+    if (!uuidPattern.test(sessionId) || !uuidPattern.test(eventId)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid session or event ID'
+      });
+    }
+
+    conn = await pool.getConnection();
+    await conn.beginTransaction();
+
+    const [games] = await conn.execute(
+      `SELECT id, completed_at
+         FROM game_sessions
+        WHERE id = ? AND player_id = ?
+        FOR UPDATE`,
+      [sessionId, playerId]
+    );
+
+    if (!games.length || games[0].completed_at) {
+      await conn.rollback();
+      return res.status(404).json({
+        success: false,
+        message: 'Active game session not found'
+      });
+    }
+
+    const [duplicates] = await conn.execute(
+      `SELECT event_id, merge_count, period_index
+         FROM game_move_events
+        WHERE game_session_id = ? AND event_id = ?`,
+      [sessionId, eventId]
+    );
+
+    if (duplicates.length) {
+      if (Number(duplicates[0].merge_count) !== mergeCount) {
+        await conn.rollback();
+        return res.status(409).json({
+          success: false,
+          message: 'Move event ID already used with different data'
+        });
+      }
+
+      await conn.commit();
+      return res.json({
+        success: true,
+        duplicate: true,
+        periodIndex: Number(duplicates[0].period_index)
+      });
+    }
+
+    const [economies] = await conn.execute(
+      `SELECT id, gas_balance, gas_consumed, started_at,
+              last_gas_update, expires_at
+         FROM economy_sessions
+        WHERE game_session_id = ?
+          AND player_id = ?
+          AND status = 'active'
+          AND interest_mode = 'collatz'
+        ORDER BY id DESC
+        LIMIT 1`,
+      [sessionId, playerId]
+    );
+
+    if (!economies.length) {
+      await conn.rollback();
+      return res.status(409).json({
+        success: false,
+        message: 'No active Collatz economy session'
+      });
+    }
+
+    const economy = economies[0];
+
+    const [periodRows] = await conn.execute(
+      `SELECT COALESCE(MAX(period_index), 0) AS latest_period
+         FROM economy_rate_periods
+        WHERE session_id = ?`,
+      [economy.id]
+    );
+
+    const latestPeriod = Number(periodRows[0].latest_period || 0);
+    const gasBalance = Number(economy.gas_balance || 0);
+    let periodIndex;
+
+    if (gasBalance > 0) {
+      const [elapsedRows] = await conn.execute(
+        `SELECT GREATEST(
+            0,
+            TIMESTAMPDIFF(
+              SECOND,
+              COALESCE(last_gas_update, started_at),
+              LEAST(NOW(6), COALESCE(expires_at, NOW(6)))
+            )
+         ) AS elapsed_seconds
+         FROM economy_sessions
+        WHERE id = ?`,
+        [economy.id]
+      );
+
+      const elapsed = Math.min(
+        gasBalance,
+        Math.max(0, Number(elapsedRows[0]?.elapsed_seconds || 0))
+      );
+
+      const runtime = Number(economy.gas_consumed || 0) + elapsed;
+      periodIndex = Math.max(latestPeriod + 1, Math.floor(runtime / 5) + 1);
+    } else {
+      periodIndex = latestPeriod + 1;
+    }
+
+    const [sequenceRows] = await conn.execute(
+      `SELECT COALESCE(MAX(move_sequence), 0) + 1 AS next_sequence
+         FROM game_move_events
+        WHERE game_session_id = ?`,
+      [sessionId]
+    );
+
+    const moveSequence = Number(sequenceRows[0].next_sequence);
+
+    await conn.execute(
+      `INSERT INTO game_move_events (
+         game_session_id, event_id, move_sequence,
+         merge_count, period_index
+       ) VALUES (?, ?, ?, ?, ?)`,
+      [sessionId, eventId, moveSequence, mergeCount, periodIndex]
+    );
+
+    await conn.commit();
+
+    return res.status(201).json({
+      success: true,
+      duplicate: false,
+      moveSequence,
+      periodIndex
+    });
+
+  } catch (err) {
+    if (conn) await conn.rollback();
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({
+        success: false,
+        message: 'Duplicate move event'
+      });
+    }
+    console.error('Move event recording error:', err);
+    return res.status(500).json({
+      success: false,
+      message: 'Could not record move event'
+    });
+  } finally {
+    if (conn) conn.release();
+  }
+});
+
+
+// PROVABLY FAIR: create commitment before player selects ODD/EVEN.
+router.post('/game/fairness/commit', async (req, res) => {
+  let conn;
+
+  try {
+    const playerId =
+      req.playerId ||
+      req.user?.playerId ||
+      req.user?.id ||
+      req.auth?.playerId ||
+      req.player?.id;
+
+    if (!playerId) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authenticated player identity not found'
+      });
+    }
+
+    conn = await pool.getConnection();
+    await conn.beginTransaction();
+
+    const commitment = await createCommitment(conn, playerId);
+
+    await conn.commit();
+
+    return res.json({
+      success: true,
+      commitmentId: commitment.commitmentId,
+      serverSeedHash: commitment.serverSeedHash,
+      status: 'committed'
+    });
+  } catch (error) {
+    if (conn) await conn.rollback();
+
+    console.error('Fairness commitment error:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Could not create fairness commitment'
+    });
+  } finally {
+    if (conn) conn.release();
   }
 });
 

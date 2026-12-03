@@ -1,0 +1,319 @@
+'use strict';
+
+const crypto = require('crypto');
+
+const MAX_RATE = 100;
+const ALGORITHM = 'aes-256-gcm';
+
+function encryptionKey() {
+  const key = process.env.PROVABLY_FAIR_ENCRYPTION_KEY;
+
+  if (!key || !/^[a-f0-9]{64}$/i.test(key)) {
+    throw new Error('Invalid PROVABLY_FAIR_ENCRYPTION_KEY in .env');
+  }
+
+  return Buffer.from(key, 'hex');
+}
+
+function hashSeed(seed) {
+  return crypto.createHash('sha256')
+    .update(seed, 'utf8')
+    .digest('hex');
+}
+
+function encryptSeed(seed) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv(ALGORITHM, encryptionKey(), iv);
+
+  const ciphertext = Buffer.concat([
+    cipher.update(seed, 'utf8'),
+    cipher.final()
+  ]);
+
+  return {
+    ciphertext: ciphertext.toString('hex'),
+    iv: iv.toString('hex'),
+    tag: cipher.getAuthTag().toString('hex')
+  };
+}
+
+function decryptSeed(row) {
+  const decipher = crypto.createDecipheriv(
+    ALGORITHM,
+    encryptionKey(),
+    Buffer.from(row.server_seed_iv, 'hex')
+  );
+
+  decipher.setAuthTag(Buffer.from(row.server_seed_tag, 'hex'));
+
+  return Buffer.concat([
+    decipher.update(Buffer.from(row.server_seed_ciphertext, 'hex')),
+    decipher.final()
+  ]).toString('utf8');
+}
+
+async function createCommitment(conn, playerId) {
+  const seed = crypto.randomBytes(32).toString('hex');
+  const encrypted = encryptSeed(seed);
+  const id = crypto.randomUUID();
+  const commitment = hashSeed(seed);
+
+  await conn.execute(
+    `INSERT INTO provably_fair_sessions
+      (id, player_id, server_seed_hash,
+       server_seed_ciphertext, server_seed_iv, server_seed_tag, status)
+     VALUES (?, ?, ?, ?, ?, ?, 'committed')`,
+    [
+      id, playerId, commitment,
+      encrypted.ciphertext, encrypted.iv, encrypted.tag
+    ]
+  );
+
+  return {
+    commitmentId: id,
+    serverSeedHash: commitment,
+    algorithm: 'SHA-256'
+  };
+}
+
+async function lockCommitment(conn, data) {
+  const {
+    commitmentId, playerId, gameSessionId,
+    clientSeed, tradingPosition
+  } = data;
+
+  if (
+    !commitmentId ||
+    typeof clientSeed !== 'string' ||
+    clientSeed.length < 1 ||
+    clientSeed.length > 128 ||
+    !['odd', 'even'].includes(tradingPosition)
+  ) {
+    throw new Error('Invalid fairness commitment details.');
+  }
+
+  const [rows] = await conn.execute(
+    `SELECT *
+       FROM provably_fair_sessions
+      WHERE id = ?
+        AND player_id = ?
+        AND status = 'committed'
+        AND game_session_id IS NULL
+      FOR UPDATE`,
+    [commitmentId, playerId]
+  );
+
+  if (!rows.length) {
+    throw new Error('Fairness commitment is invalid or already used.');
+  }
+
+  await conn.execute(
+    `UPDATE provably_fair_sessions
+        SET game_session_id = ?,
+            client_seed = ?,
+            trading_position = ?,
+            status = 'locked',
+            locked_at = NOW(6)
+      WHERE id = ?`,
+    [gameSessionId, clientSeed, tradingPosition, commitmentId]
+  );
+
+  return {
+    commitmentId,
+    serverSeedHash: rows[0].server_seed_hash,
+    clientSeed
+  };
+}
+
+
+async function calculatePeriodProof(conn, data) {
+  const {
+    gameSessionId, economySessionId, periodIndex,
+    balanceBefore, maxRate = MAX_RATE,
+    previousRate = 0, smoothFactor = 0.3
+  } = data;
+
+  const [rows] = await conn.execute(
+    `SELECT * FROM provably_fair_sessions
+      WHERE game_session_id = ? AND status = 'locked' LIMIT 1`,
+    [gameSessionId]
+  );
+  if (!rows.length) throw new Error('Locked fairness commitment not found.');
+
+  const fairness = rows[0];
+  const serverSeed = decryptSeed(fairness);
+  if (hashSeed(serverSeed) !== fairness.server_seed_hash) {
+    throw new Error('Server seed commitment verification failed.');
+  }
+
+  const [moves] = await conn.execute(
+    `SELECT move_sequence, merge_count FROM game_move_events
+      WHERE game_session_id = ? AND period_index = ?
+      ORDER BY move_sequence`,
+    [gameSessionId, periodIndex]
+  );
+
+  const [merges] = await conn.execute(
+    `SELECT merge_sequence, merged_tile, collatz_seed,
+            odd_transitions, even_transitions, collatz_steps
+       FROM game_merge_events
+      WHERE game_session_id = ? AND period_index = ?
+      ORDER BY merge_sequence`,
+    [gameSessionId, periodIndex]
+  );
+
+  const moveCount = moves.length;
+  const mergeCount = merges.length;
+  const mergeEfficiency = moveCount
+    ? Math.min(1, mergeCount / moveCount) : 0;
+
+  const tiles = merges.map(e => Math.max(2, Number(e.merged_tile) || 2));
+  const quality = tiles.length
+    ? Math.min(1, tiles.reduce((sum, tile) =>
+        sum + Math.min(1, Math.log2(tile) / 11), 0) / tiles.length)
+    : 0;
+
+  const collatzSteps = merges.reduce(
+    (sum, e) => sum + Math.max(0, Number(e.collatz_steps) || 0), 0
+  );
+  const collatzIntensity = mergeCount
+    ? Math.min(1, collatzSteps / (mergeCount * 100)) : 0;
+
+  const canonical = {
+    moves: moves.map(e => ({
+      sequence: Number(e.move_sequence),
+      merges: Number(e.merge_count)
+    })),
+    merges: merges.map(e => ({
+      sequence: Number(e.merge_sequence),
+      tile: String(e.merged_tile),
+      seed: String(e.collatz_seed),
+      odd: Number(e.odd_transitions),
+      even: Number(e.even_transitions),
+      steps: Number(e.collatz_steps)
+    }))
+  };
+
+  const eventDigest = crypto.createHash('sha256')
+    .update(JSON.stringify(canonical)).digest('hex');
+
+  const riskPercent = Math.min(100, Math.max(1, Number(maxRate) || 12));
+  const nonce = Number(periodIndex);
+  const message = [
+    fairness.client_seed, gameSessionId, String(nonce),
+    eventDigest, String(riskPercent)
+  ].join(':');
+
+  const hmac = crypto.createHmac('sha256', Buffer.from(serverSeed, 'hex'))
+    .update(message).digest();
+
+  const randomByte = hmac[0];
+  const outcome = randomByte < 128 ? 'odd' : 'even';
+  const direction = outcome === fairness.trading_position ? 1 : -1;
+
+  // Merge efficiency and quality make the rate respond faster.
+  // Repeated slides and idle periods reduce responsiveness.
+  const baseSmooth = Math.min(0.8,
+    Math.max(0.05, Number(smoothFactor) || 0.3));
+
+  const smoothingFactor = Math.min(0.8, Math.max(0.05,
+    baseSmooth
+    + (mergeEfficiency - 0.25) * 0.35
+    + quality * 0.15
+    + collatzIntensity * 0.10
+    - (moveCount === 0 ? 0.15 : 0)
+  ));
+
+  // Risk is a ceiling. Activity determines the actual target magnitude.
+  const activity = Math.min(1, moveCount / 8);
+  const magnitudeFactor = moveCount === 0 ? 0 : Math.min(1, Math.max(0,
+    0.08 + activity * 0.12
+    + mergeEfficiency * 0.35
+    + quality * 0.25
+    + collatzIntensity * 0.20
+  ));
+
+  const targetRate = direction * riskPercent * magnitudeFactor;
+
+  // Inactive five-second periods must have exactly zero rate.
+  // Do not carry the previous period's rate into an inactive period.
+  const rate = moveCount === 0
+    ? 0
+    : Math.max(-riskPercent, Math.min(riskPercent,
+        Number(previousRate || 0) * (1 - smoothingFactor)
+        + targetRate * smoothingFactor
+      ));
+
+  const before = Number(balanceBefore);
+  const after = Math.max(0, before * (1 + rate / 100));
+
+  await conn.execute(
+    `INSERT INTO provably_fair_periods (
+       game_session_id, economy_session_id, period_index, nonce,
+       commitment_hash, client_seed, event_count, event_digest,
+       hmac_digest, random_byte, outcome, player_position,
+       risk_percent, rate_percent, balance_before, balance_after,
+       smoothing_factor, move_count, merge_efficiency
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      gameSessionId, economySessionId, periodIndex, nonce,
+      fairness.server_seed_hash, fairness.client_seed,
+      mergeCount, eventDigest, hmac.toString('hex'),
+      randomByte, outcome, fairness.trading_position,
+      riskPercent, rate, before, after,
+      smoothingFactor, moveCount, mergeEfficiency
+    ]
+  );
+
+  return {
+    rate, balanceAfter: after, outcome, randomByte,
+    hmacDigest: hmac.toString('hex'),
+    smoothingFactor, moveCount, mergeEfficiency, collatzSteps
+  };
+}
+
+async function revealServerSeed(conn, gameSessionId) {
+  const [rows] = await conn.execute(
+    `SELECT *
+       FROM provably_fair_sessions
+      WHERE game_session_id = ?
+        AND status = 'locked'
+      FOR UPDATE`,
+    [gameSessionId]
+  );
+
+  if (!rows.length) {
+    throw new Error('Fairness session not found for reveal.');
+  }
+
+  const row = rows[0];
+  const seed = decryptSeed(row);
+
+  if (hashSeed(seed) !== row.server_seed_hash) {
+    throw new Error('Seed verification failed during reveal.');
+  }
+
+  await conn.execute(
+    `UPDATE provably_fair_sessions
+        SET server_seed_revealed = ?,
+            status = 'revealed',
+            revealed_at = NOW(6)
+      WHERE id = ?`,
+    [seed, row.id]
+  );
+
+  return {
+    commitmentId: row.id,
+    serverSeed: seed,
+    serverSeedHash: row.server_seed_hash,
+    clientSeed: row.client_seed
+  };
+}
+
+module.exports = {
+  createCommitment,
+  lockCommitment,
+  calculatePeriodProof,
+  revealServerSeed,
+  hashSeed
+};

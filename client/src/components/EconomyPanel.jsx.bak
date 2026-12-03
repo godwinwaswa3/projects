@@ -1,3 +1,4 @@
+import CollatzRateVisualizer from './CollatzRateVisualizer'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Line } from 'react-chartjs-2'
 import {
@@ -176,21 +177,36 @@ function EconomyPanel() {
       })
   }, [session, config, loadSnapshots])
 
-  const chartData = {
-    labels: snapshots.map(snapshot =>
-      formatTime(snapshot.elapsedSeconds)
-    ),
 
+  // Reconstruct the actual recorded economy trajectory.
+  const orderedSnapshots = [...snapshots]
+    .filter(snapshot =>
+      Number.isFinite(Number(snapshot.elapsedSeconds)) &&
+      Number.isFinite(Number(snapshot.amount))
+    )
+    .sort((a, b) =>
+      Number(a.elapsedSeconds) - Number(b.elapsedSeconds)
+    )
+
+  const chartData = {
     datasets: [
       {
-        label: 'Economy Balance',
-        data: snapshots.map(snapshot => snapshot.amount),
-
-        borderWidth: 2,
-        tension: 0.35,
-
+        label: 'Recorded Economy Balance',
+        data: orderedSnapshots.map(snapshot => ({
+          x: Number(snapshot.elapsedSeconds),
+          y: Number(snapshot.amount)
+        })),
+        parsing: false,
+        showLine: true,
+        borderColor: '#38bdf8',
+        backgroundColor: '#38bdf8',
+        borderWidth: 2.5,
+        tension: 0,
         pointRadius: 3,
-        pointHoverRadius: 6
+        pointHoverRadius: 7,
+        pointBackgroundColor: '#f59e0b',
+        pointBorderColor: '#ffffff',
+        pointBorderWidth: 1
       }
     ]
   }
@@ -198,41 +214,71 @@ function EconomyPanel() {
   const chartOptions = {
     responsive: true,
     maintainAspectRatio: false,
-
     interaction: {
       intersect: false,
-      mode: 'index'
+      mode: 'nearest'
     },
-
     plugins: {
       legend: {
-        display: true
+        display: true,
+        labels: {
+          color: '#e2e8f0'
+        }
       },
-
       tooltip: {
         callbacks: {
+          title(items) {
+            const seconds = Number(items[0]?.parsed.x || 0)
+            const hours = Math.floor(seconds / 3600)
+            const minutes = Math.floor((seconds % 3600) / 60)
+            const remainingSeconds = Math.floor(seconds % 60)
+
+            return [
+              hours,
+              minutes,
+              remainingSeconds
+            ].map(value => String(value).padStart(2, '0')).join(':')
+          },
           label(context) {
             return `Balance: ${formatMoney(context.parsed.y)}`
           }
         }
       }
     },
-
     scales: {
       x: {
+        type: 'linear',
         title: {
           display: true,
-          text: 'Elapsed time'
+          text: 'Elapsed session time (seconds)',
+          color: '#e2e8f0'
+        },
+        ticks: {
+          color: '#cbd5e1',
+          callback(value) {
+            return formatTime(Number(value))
+          }
+        },
+        grid: {
+          color: 'rgba(148, 163, 184, 0.15)'
         }
       },
-
       y: {
+        type: 'linear',
+        title: {
+          display: true,
+          text: 'Economy balance',
+          color: '#e2e8f0'
+        },
         beginAtZero: false,
-
         ticks: {
+          color: '#cbd5e1',
           callback(value) {
             return Number(value).toLocaleString()
           }
+        },
+        grid: {
+          color: 'rgba(148, 163, 184, 0.18)'
         }
       }
     }
@@ -241,6 +287,15 @@ function EconomyPanel() {
   const active = session?.status === 'active'
   const settled = session?.status === 'settled'
 
+  const baseBalance = Number(
+    session?.baseBalance ?? session?.config?.initialBalance ?? 0
+  )
+  const endingBalance = Number(
+    session?.finalBalance ?? session?.balance ?? 0
+  )
+  const profitLoss = endingBalance - baseBalance
+
+
   return (
     <section className="economy-panel">
 
@@ -248,7 +303,15 @@ function EconomyPanel() {
 
         <div>
           <span className="eyebrow">FINANCIAL GROWTH</span>
-          <h2>Credit Economy</h2>
+          <h2>
+  {session?.interestMode === 'collatz'
+    ? 'Collatz Economy Engine'
+    : 'Credit Economy'}
+</h2>
+
+        {session?.interestMode === 'collatz' && session?.status === 'active' && (
+          <CollatzRateVisualizer sessionId={session.sessionId} />
+        )}
         </div>
 
 
@@ -295,101 +358,40 @@ function EconomyPanel() {
 
         <>
 
-          <div className="economy-status-row">
+          <div className="economy-session-details">
+            <div style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap'}}>
+              <div style={{display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap'}}>
+                <span>ECONOMY SESSION ID</span>
+                <strong>{session.sessionId}</strong>
+                <span style={{
+                  color: profitLoss > 0 ? '#22c55e' : profitLoss < 0 ? '#ef4444' : '#cbd5e1',
+                  fontWeight: 700
+                }}>
+                  {profitLoss > 0
+                    ? `Profit: +${formatMoney(profitLoss)}`
+                    : profitLoss < 0
+                      ? `Loss: ${formatMoney(Math.abs(profitLoss))}`
+                      : 'Break-even'}
+                </span>
+              </div>
 
-            <span className="economy-status-label">
-              SESSION STATUS
-            </span>
-
-            <span
-              className={`economy-status ${
-                active
-                  ? 'economy-status-active'
-                  : settled
-                    ? 'economy-status-settled'
-                    : ''
-              }`}
-            >
-              {session.status?.toUpperCase()}
-            </span>
-
-          </div>
-
-          <div className="economy-balance-card">
-
-            <span className="economy-balance-label">
-              {settled
-                ? 'FINAL BALANCE'
-                : 'CURRENT BALANCE'}
-            </span>
-
-            <strong className="economy-balance">
-              {formatMoney(
-                settled
-                  ? session.finalBalance ?? session.balance
-                  : session.balance
-              )}
-            </strong>
-
-            <span className="economy-currency">
-              Economy Units
-            </span>
-
-          </div>
-
-          <div className="economy-metrics">
-
-            <div className="economy-metric">
-
-              <span>INITIAL BALANCE</span>
-
-              <strong>
-                {formatMoney(
-                  session.baseBalance ??
-                  session.config?.initialBalance
-                )}
-              </strong>
-
-            </div>
-
-            <div className="economy-metric">
-
-              <span>SESSION DURATION</span>
-
-              <strong>
-                {formatTime(session.durationSeconds)}
-              </strong>
-
-            </div>
-
-            <div className="economy-metric">
-
-              <span>
-                {active ? 'TIME REMAINING' : 'TIME ELAPSED'}
+              <span style={{
+                padding: '5px 11px',
+                borderRadius: '999px',
+                fontSize: '12px',
+                fontWeight: 700,
+                background: active ? 'rgba(34,197,94,0.16)' : 'rgba(148,163,184,0.18)',
+                color: active ? '#4ade80' : '#cbd5e1',
+                border: `1px solid ${active ? '#22c55e' : '#64748b'}`
+              }}>
+                {(session.status || 'unknown').toUpperCase()}
               </span>
-
-              <strong>
-                {active
-                  ? formatTime(remaining)
-                  : formatTime(session.elapsedSeconds)}
-              </strong>
-
             </div>
 
-            <div className="economy-metric">
-
-              <span>INTEREST RATE</span>
-
-              <strong>
-                {Number(
-                  session.config?.interestRate ??
-                  config?.interestRate ??
-                  0
-                ) * 100}%
-              </strong>
-
+            <div style={{display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginTop: '10px'}}>
+              
+              <strong>{session.gameSessionId ?? 'Unavailable'}</strong>
             </div>
-
           </div>
 
           <div className="economy-chart-section">
@@ -401,7 +403,7 @@ function EconomyPanel() {
                   PERFORMANCE
                 </span>
 
-                <h3>Growth trajectory</h3>
+                
               </div>
 
             </div>
@@ -427,17 +429,7 @@ function EconomyPanel() {
 
           </div>
 
-          <div className="economy-session-details">
 
-            <span>
-              SESSION ID
-            </span>
-
-            <strong>
-              {session.sessionId}
-            </strong>
-
-          </div>
 
         </>
 

@@ -1,3 +1,5 @@
+import ProvablyFairPanel from './components/ProvablyFairPanel'
+import useProvablyFair from './hooks/useProvablyFair';
 import CollatzRateVisualizer from './components/CollatzRateVisualizer'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import AccountModal from './components/AccountModal'
@@ -12,16 +14,21 @@ import {
   saveAuthSession,
   clearAuthSession,
   getCredits,
+  getCollatzRateState,
   getWallet,
   claimMilestone,
     startGameSession,
   getCurrentGameSession,
   claimScoreBonus,
   claimScoreGas,
-  saveGameState
+  saveGameState,
+  recordMergeEvent,
+  recordMoveEvent
 } from './api/api'
 
 import './App.css'
+import './styles/provably-fair.css'
+import './styles/investment-modal.css'
 
 const SIZE = 4
 
@@ -137,6 +144,15 @@ function canMove(board) {
 }
 
 function App() {
+  const {
+    commitment,
+    clientSeed,
+    loading: fairnessLoading,
+    error: fairnessError,
+    prepare: prepareFairness
+  } = useProvablyFair();
+
+
   const [board, setBoard] = useState(newGameBoard)
   const [score, setScore] = useState(0)
   const [milestoneQueue, setMilestoneQueue] = useState([])
@@ -195,24 +211,86 @@ const [authReady, setAuthReady] = useState(false)
   const [gameOver, setGameOver] = useState(false)
   const [won, setWon] = useState(false)
   const [gameSessionReady, setGameSessionReady] = useState(false)
+  const [needsInvestment, setNeedsInvestment] = useState(false)
+  const investmentPromptRef = useRef(false)
 
   const [investmentModalOpen, setInvestmentModalOpen] = useState(false)
   const [investmentAmount, setInvestmentAmount] = useState('')
+  const [tradingPosition, setTradingPosition] = useState('odd')
+  const [riskPercent, setRiskPercent] = useState(12)
   const [investmentWalletBalance, setInvestmentWalletBalance] = useState('0.00')
   const [investmentCurrency, setInvestmentCurrency] = useState('KES')
+  const [investmentWallets, setInvestmentWallets] = useState([])
+  const [investmentWalletId, setInvestmentWalletId] = useState('')
   const [investmentLoading, setInvestmentLoading] = useState(false)
   const [investmentError, setInvestmentError] = useState('')
   const [investmentEconomySessionId, setInvestmentEconomySessionId] = useState(null)
 
+  const [liveEconomyState, setLiveEconomyState] = useState(null)
+
+  useEffect(() => {
+    if (!investmentEconomySessionId) {
+      setLiveEconomyState(null)
+      return
+    }
+
+    let cancelled = false
+
+    const refreshLiveEconomy = async () => {
+      try {
+        const response = await getCollatzRateState(investmentEconomySessionId)
+        const data = response.data || response
+
+        const balance = Number(data.balance)
+        const initialBalance = Number(data.initialBalance)
+
+        if (
+          !cancelled &&
+          Number.isFinite(balance) &&
+          Number.isFinite(initialBalance)
+        ) {
+          setLiveEconomyState({
+            balance,
+            initialBalance,
+            status: data.status
+          })
+        }
+      } catch (error) {
+        if (!cancelled) {
+          console.error('Live P&L refresh failed:', error)
+        }
+      }
+    }
+
+    refreshLiveEconomy()
+    const interval = setInterval(refreshLiveEconomy, 5000)
+
+    return () => {
+      cancelled = true
+      clearInterval(interval)
+    }
+  }, [investmentEconomySessionId])
+
+
 
   const refreshInvestmentWallet = useCallback(async () => {
     const response = await getWallet()
-    const wallet = response.wallet || response.data?.wallet || response
+    const wallets = response.wallets || response.data?.wallets || []
 
+    if (!wallets.length) {
+      throw new Error('Create a wallet before starting an economy session.')
+    }
+
+    const wallet =
+      wallets.find(item => String(item.id) === String(investmentWalletId)) ||
+      wallets[0]
+
+    setInvestmentWallets(wallets)
+    setInvestmentWalletId(wallet.id)
     setInvestmentWalletBalance(String(wallet.balance ?? '0.00'))
     setInvestmentCurrency(wallet.currency || 'KES')
     return wallet
-  }, [])
+  }, [investmentWalletId])
 
   const sessionPromiseRef = useRef(null)
 const scoreClaimedRef = useRef(false)
@@ -226,8 +304,14 @@ const gameInitializationPromiseRef = useRef(null)
   
   const [touchStart, setTouchStart] = useState(null)
 
-const createGameSession = useCallback((initialAmount) => {
-  const promise = startGameSession(initialAmount).then(response => {
+const createGameSession = useCallback((initialAmount, walletId, position, commitmentId, clientSeed, selectedRisk = 12) => {
+  if (!commitmentId || !clientSeed) {
+    return Promise.reject(new Error('Provably Fair commitment is not ready. Please refresh and try again.'));
+  }
+
+  const promise = startGameSession(
+    initialAmount, walletId, position, commitmentId, clientSeed, selectedRisk
+  ).then(response => {
     if (!response.sessionId) {
       throw new Error('Server did not return a game session ID')
     }
@@ -239,6 +323,17 @@ const createGameSession = useCallback((initialAmount) => {
 }, [])
   
 const startNewGame = useCallback(async () => {
+  if (!authReady) {
+    setRewardMessage('Checking your sign-in status. Please try again.')
+    return
+  }
+
+  if (!account?.playerId) {
+    setInvestmentModalOpen(false)
+    setAccountModalOpen(true)
+    return
+  }
+
   if (startingGameRef.current) return
   startingGameRef.current = true
 
@@ -264,9 +359,11 @@ const startNewGame = useCallback(async () => {
     }
 
     setGameSessionReady(false)
+    setInvestmentEconomySessionId(null)
     setInvestmentError('')
     setInvestmentAmount('')
     await refreshInvestmentWallet()
+    await prepareFairness()
     setInvestmentModalOpen(true)
 
   } catch (error) {
@@ -275,10 +372,17 @@ const startNewGame = useCallback(async () => {
   } finally {
     startingGameRef.current = false
   }
-}, [gameOver, refreshInvestmentWallet])
+}, [gameOver, refreshInvestmentWallet, prepareFairness, authReady, account?.playerId])
 
   async function submitInvestment(event) {
     event.preventDefault()
+
+    if (!authReady || !account?.playerId) {
+      setInvestmentModalOpen(false)
+      setAccountModalOpen(true)
+      return
+    }
+
     if (investmentLoading) return
 
     const raw = investmentAmount.trim()
@@ -297,7 +401,30 @@ const startNewGame = useCallback(async () => {
 
     try {
       const amount = Number(raw).toFixed(2)
-      const nextSessionPromise = createGameSession(amount)
+
+      // Use an existing valid commitment, or create one now.
+      // Use the returned values directly; do not depend on React state timing.
+      const fairness = (
+        commitment?.id && clientSeed
+          ? {
+              commitmentId: commitment.id,
+              clientSeed
+            }
+          : await prepareFairness()
+      )
+
+      if (!fairness?.commitmentId || !fairness?.clientSeed) {
+        throw new Error('The server did not confirm a fairness commitment. Please retry.')
+      }
+
+      const nextSessionPromise = createGameSession(
+        amount,
+        investmentWalletId,
+        tradingPosition,
+        fairness.commitmentId,
+        fairness.clientSeed,
+        riskPercent
+      )
       const nextSession = await nextSessionPromise
       const economySessionId = Number(
         nextSession.economySessionId ?? nextSession.economy?.sessionId
@@ -318,6 +445,8 @@ const startNewGame = useCallback(async () => {
       setScore(0)
       setGameOver(false)
       setWon(false)
+      setNeedsInvestment(false)
+      investmentPromptRef.current = false
       setRewardMessage('')
       setMilestoneQueue([])
 
@@ -433,19 +562,29 @@ const startNewGame = useCallback(async () => {
     if (cancelled) return
 
     if (result.needsInvestment) {
+      setTradingPosition('odd')
       boardRef.current = result.board
       scoreRef.current = 0
       setBoard(result.board)
       setScore(0)
       setWon(false)
       setGameOver(false)
-      setGameSessionReady(false)
+      setNeedsInvestment(true)
+      setGameSessionReady(true)
       setInvestmentError('')
-      refreshInvestmentWallet()
-        .then(() => setInvestmentModalOpen(true))
-        .catch(error => setInvestmentError(error.message || 'Unable to load wallet'))
+      setInvestmentModalOpen(false)
+      investmentPromptRef.current = false
       return
     }
+
+    // Restore the immutable trading position with the saved game.
+    setTradingPosition(result.session.tradingPosition || 'odd')
+    setRiskPercent(Number(result.session.riskPercent || 12))
+
+    // Resuming an existing game must never require a new investment.
+    setNeedsInvestment(false)
+    setInvestmentModalOpen(false)
+    investmentPromptRef.current = false
 
     boardRef.current = result.board
     scoreRef.current = result.score
@@ -682,7 +821,28 @@ useEffect(() => {
 }, [milestoneQueue, loadCredits])
   
   const move = useCallback((direction) => {
-    if (gameOver || !gameSessionReady) return
+    if (gameOver) return
+
+    if (needsInvestment) {
+      if (!authReady) return
+
+      if (!account?.playerId) {
+        setInvestmentModalOpen(false)
+        setAccountModalOpen(true)
+        return
+      }
+
+      setInvestmentError('')
+      refreshInvestmentWallet()
+        .then(() => setInvestmentModalOpen(true))
+        .catch(error => {
+          setInvestmentError(error.message || 'Unable to load wallet')
+          setInvestmentModalOpen(true)
+        })
+      return
+    }
+
+    if (!gameSessionReady) return
 
     const result = moveBoard(boardRef.current, direction)
 
@@ -733,18 +893,47 @@ useEffect(() => {
     if (sessionPromiseRef.current) {
       const gameSessionPromise = sessionPromiseRef.current
 
+      // Generate stable IDs once so retries cannot create new merge identities.
+      const mergeEvents = result.mergedTiles.map(mergedTile => ({
+        eventId: globalThis.crypto.randomUUID(),
+        mergedTile
+      }))
+
+      const moveEvent = {
+        eventId: globalThis.crypto.randomUUID(),
+        mergeCount: result.mergedTiles.length
+      }
+
       const queuedSave = stateQueueRef.current
         .catch(() => {})
         .then(async () => {
           const session = await gameSessionPromise
 
-          return saveGameState(
+          const savedState = await saveGameState(
             session.sessionId,
             result.board,
             updatedScore,
             updatedWon,
             updatedGameOver
           )
+
+          // Record this successful move, including moves without merges.
+          await recordMoveEvent(
+            session.sessionId,
+            moveEvent.eventId,
+            moveEvent.mergeCount
+          )
+
+          // Record actual merges sequentially after the matching board save.
+          for (const mergeEvent of mergeEvents) {
+            await recordMergeEvent(
+              session.sessionId,
+              mergeEvent.eventId,
+              mergeEvent.mergedTile
+            )
+          }
+
+          return savedState
         })
 
       stateQueueRef.current = queuedSave
@@ -778,7 +967,15 @@ useEffect(() => {
 
       gasQueueRef.current = queuedRequest
     }
-  }, [gameOver, won, gameSessionReady])
+  }, [
+    gameOver,
+    won,
+    gameSessionReady,
+    needsInvestment,
+    refreshInvestmentWallet,
+    authReady,
+    account?.playerId
+  ])
 
   useEffect(() => {
     function handleKeyDown(event) {
@@ -816,6 +1013,22 @@ useEffect(() => {
 function handleSignedOut() {
   setAccount(null)
   setAccountModalOpen(false)
+
+  setCredits(null)
+  setCreditsLoading(false)
+  setCreditsError('')
+
+  setInvestmentModalOpen(false)
+  setInvestmentAmount('')
+  setInvestmentWalletBalance('0.00')
+  setInvestmentCurrency('KES')
+  setInvestmentWallets([])
+  setInvestmentWalletId('')
+  setInvestmentLoading(false)
+  setInvestmentError('')
+  setInvestmentEconomySessionId(null)
+  setNeedsInvestment(false)
+  investmentPromptRef.current = false
 }
 
   function handleTouchStart(event) {
@@ -845,6 +1058,18 @@ function handleSignedOut() {
   }
 
   const highestTile = Math.max(...board.flat())
+
+  const livePnl = liveEconomyState
+    ? liveEconomyState.balance - liveEconomyState.initialBalance
+    : null
+
+  const livePnlDisplay = livePnl === null
+    ? '—'
+    : `${livePnl > 0 ? '+' : livePnl < 0 ? '−' : ''}${investmentCurrency} ${Math.abs(livePnl).toLocaleString(undefined, {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+      })}`
+
 
   return (
     <main className="app-shell">
@@ -964,17 +1189,6 @@ function handleSignedOut() {
 
       {route === '/play' && (
       <section className="game-section">
-        <div className="game-heading">
-          <div>
-            <span className="eyebrow">CLASSIC MODE</span>
-            <h2>2048</h2>
-          </div>
-
-          <button className="new-game-button" onClick={startNewGame}>
-            <span>↻</span> New game
-          </button>
-        </div>
-
         <div className="stats play-stats">
           <div className="stat-card">
             <span>CURRENT SCORE</span>
@@ -1016,6 +1230,41 @@ function handleSignedOut() {
                 {creditsError}
               </small>
             )}
+          </div>
+          <div className="stat-card live-pnl-stat">
+            <span>LIVE P&amp;L</span>
+            <strong
+              className={
+                livePnl === null
+                  ? ''
+                  : livePnl > 0
+                    ? 'pnl-positive'
+                    : livePnl < 0
+                      ? 'pnl-negative'
+                      : 'pnl-neutral'
+              }
+              aria-live="polite"
+            >
+              {livePnlDisplay}
+            </strong>
+            <small>
+              {liveEconomyState
+                ? liveEconomyState.status === 'settled'
+                  ? 'SETTLED'
+                  : 'LIVE'
+                : 'NO ACTIVE SESSION'}
+            </small>
+          </div>
+
+          <div className="stat-card new-game-stat">
+            <span>NEW GAME</span>
+            <button
+              type="button"
+              className="new-game-button"
+              onClick={startNewGame}
+            >
+              NEW
+            </button>
           </div>
         </div>
 
@@ -1075,7 +1324,9 @@ function handleSignedOut() {
       )}
 
       {route === '/wallet' && (
-        <FinancialWallet />
+        account?.playerId
+          ? <FinancialWallet key={account.playerId} />
+          : <p className="route-message">Sign in to view your financial wallet.</p>
       )}
 
       <div hidden={route !== '/economy'}>
@@ -1201,6 +1452,30 @@ function handleSignedOut() {
             Choose the amount you want to invest from your wallet.
           </p>
 
+          <label htmlFor="investment-wallet">SELECT WALLET</label>
+          <select
+            id="investment-wallet"
+            value={investmentWalletId}
+            onChange={event => {
+              const selected = investmentWallets.find(
+                item => String(item.id) === event.target.value
+              )
+              if (selected) {
+                setInvestmentWalletId(selected.id)
+                setInvestmentWalletBalance(String(selected.balance ?? '0.00'))
+                setInvestmentCurrency(selected.currency || 'KES')
+              }
+            }}
+          >
+            {investmentWallets.map(wallet => (
+              <option key={wallet.id} value={wallet.id}>
+                {wallet.wallet_name} ({String(wallet.wallet_type).toUpperCase()})
+                {' — '}
+                {wallet.currency} {Number(wallet.balance).toFixed(2)}
+              </option>
+            ))}
+          </select>
+
           <div className="investment-wallet-balance">
             <span>AVAILABLE WALLET BALANCE</span>
             <strong>
@@ -1210,6 +1485,34 @@ function handleSignedOut() {
               })}
             </strong>
           </div>
+
+          <details className="investment-advanced">
+            <summary>Advanced settings <span>Trading position · Fairness</span></summary>
+
+            <fieldset className="trading-position-fieldset" disabled={investmentLoading}>
+              <legend>Trading position</legend>
+              <label>
+                <input type="radio" name="trading-position" value="odd"
+                  checked={tradingPosition === 'odd'}
+                  onChange={() => setTradingPosition('odd')} />
+                ODD
+              </label>
+              <label>
+                <input type="radio" name="trading-position" value="even"
+                  checked={tradingPosition === 'even'}
+                  onChange={() => setTradingPosition('even')} />
+                EVEN
+              </label>
+            </fieldset>
+
+            <ProvablyFairPanel
+              commitment={commitment}
+              clientSeed={clientSeed}
+              loading={fairnessLoading}
+              error={fairnessError}
+              onRefresh={prepareFairness}
+            />
+          </details>
 
           <label htmlFor="investment-amount">
             Investment amount ({investmentCurrency})
@@ -1228,7 +1531,33 @@ function handleSignedOut() {
             required
           />
 
-          <CollatzRateVisualizer />
+
+          <section className="investment-quick-risk">
+            <div className="investment-risk-heading">
+              <label htmlFor="investment-risk">Risk per 5-second period</label>
+              <strong>{riskPercent}%</strong>
+            </div>
+            <input
+              id="investment-risk"
+              type="range"
+              min="1"
+              max="100"
+              step="1"
+              value={riskPercent}
+              onChange={event => setRiskPercent(Number(event.target.value))}
+              disabled={investmentLoading}
+            />
+            <div className="investment-risk-limits">
+              <span>1% · Lower</span>
+              <span>100% · Maximum</span>
+            </div>
+            <p>
+              At {riskPercent}% risk, up to{' '}
+              <strong>{investmentCurrency} {(Math.max(0, Number(investmentAmount) || 0) * riskPercent / 100).toFixed(2)}</strong>
+              {' '}of the current balance is exposed per active period.
+              Losses can compound.
+            </p>
+          </section>
 
           {investmentError && (
             <p className="account-error" role="alert">{investmentError}</p>

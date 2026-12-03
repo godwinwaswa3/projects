@@ -40,53 +40,20 @@ async function ensurePlayer(playerId) {
 
 // ============================================================
 // ECONOMY CONFIGURATION
-// Duration is deliberately NOT read from economy_config.
+// Duration is supplied by the redeemed code.
 // Each session receives durationSeconds from the redeemed code.
 // ============================================================
 
-async function getEconomyConfig() {
-    const [rows] = await pool.execute(
-        `SELECT
-            initial_balance,
-            interest_rate,
-            compound_seconds,
-            plot_interval_seconds
-         FROM economy_config
-         WHERE id = 1
-         LIMIT 1`
-    );
+// Standalone economy defaults.
+// Initial balance must be supplied by the caller.
+// Game-linked Collatz sessions use their own five-second
+// gameplay-driven trading periods.
+const ECONOMY_DEFAULTS = Object.freeze({
+    interest_rate: 1,
+    compound_seconds: 30,
+    plot_interval_seconds: 5
+});
 
-    if (!rows.length) {
-        throw new Error('Economy configuration not found');
-    }
-
-    const config = rows[0];
-
-    const initialBalance = Number(config.initial_balance);
-    const interestRate = Number(config.interest_rate);
-    const compoundSeconds = Number(config.compound_seconds);
-    const plotIntervalSeconds = Number(config.plot_interval_seconds);
-
-    if (
-        !Number.isFinite(initialBalance) ||
-        initialBalance < 0 ||
-        !Number.isFinite(interestRate) ||
-        interestRate < 0 ||
-        !Number.isInteger(compoundSeconds) ||
-        compoundSeconds <= 0 ||
-        !Number.isInteger(plotIntervalSeconds) ||
-        plotIntervalSeconds <= 0
-    ) {
-        throw new Error('Invalid economy configuration');
-    }
-
-    return {
-        initial_balance: initialBalance,
-        interest_rate: interestRate,
-        compound_seconds: compoundSeconds,
-        plot_interval_seconds: plotIntervalSeconds
-    };
-}
 
 // ============================================================
 // BALANCE CALCULATION
@@ -126,6 +93,7 @@ async function getSession(sessionId, playerId) {
     const [rows] = await pool.execute(
         `SELECT
             *,
+            game_session_id AS gameSessionId,
             UNIX_TIMESTAMP(started_at) * 1000 AS started_at_ms,
             UNIX_TIMESTAMP(expires_at) * 1000 AS expires_at_ms
          FROM economy_sessions
@@ -156,14 +124,34 @@ async function getLatestSession(playerId) {
 
 async function getElapsedSeconds(session) {
     const [rows] = await pool.execute(
-        `SELECT GREATEST(
-            0,
-            TIMESTAMPDIFF(
-                MICROSECOND,
-                started_at,
-                LEAST(NOW(6), expires_at)
-            ) / 1000000
-         ) AS elapsed
+        `SELECT
+           CASE
+             WHEN interest_mode = 'collatz'
+              AND game_session_id IS NOT NULL
+             THEN LEAST(
+               duration_seconds,
+               COALESCE(gas_consumed, 0) +
+               LEAST(
+                 COALESCE(gas_balance, 0),
+                 GREATEST(
+                   0,
+                   TIMESTAMPDIFF(
+                     MICROSECOND,
+                     COALESCE(last_gas_update, started_at),
+                     LEAST(NOW(6), expires_at)
+                   ) / 1000000
+                 )
+               )
+             )
+             ELSE GREATEST(
+               0,
+               TIMESTAMPDIFF(
+                 MICROSECOND,
+                 started_at,
+                 LEAST(NOW(6), expires_at)
+               ) / 1000000
+             )
+           END AS elapsed
          FROM economy_sessions
          WHERE id = ?`,
         [session.id]
@@ -427,22 +415,15 @@ async function resolveEconomyBalance(session, elapsedSeconds) {
 // ============================================================
 
 router.get('/economy/config', async (req, res) => {
-    try {
-        const config = await getEconomyConfig();
-
-        return res.json({
-            success: true,
-            config: {
-                initialBalance: config.initial_balance,
-                interestRate: config.interest_rate,
-                compoundSeconds: config.compound_seconds,
-                plotIntervalSeconds: config.plot_interval_seconds
-            }
-        });
-
-    } catch (error) {
-        return sendError(res, error, 'Economy config error');
-    }
+    return res.json({
+        success: true,
+        config: {
+            initialBalance: null,
+            interestRate: ECONOMY_DEFAULTS.interest_rate,
+            compoundSeconds: ECONOMY_DEFAULTS.compound_seconds,
+            plotIntervalSeconds: ECONOMY_DEFAULTS.plot_interval_seconds
+        }
+    });
 });
 
 // ============================================================
@@ -458,12 +439,8 @@ router.post('/economy/start', async (req, res) => {
 
         await ensurePlayer(playerId);
 
-        const config = await getEconomyConfig();
-
-        // Balance comes from the request or financial config.
-        const rawBalance =
-            req.body?.initialBalance ?? config.initial_balance;
-
+        // Initial balance must be explicitly supplied by the caller.
+        const rawBalance = req.body?.initialBalance;
         const baseBalance = Number(rawBalance);
 
         if (
@@ -478,7 +455,7 @@ router.post('/economy/start', async (req, res) => {
         }
 
         // Duration MUST come from the redeemed code.
-        // Never fall back to economy_config.duration_seconds.
+        // Never derive duration from global configuration.
         const durationSeconds = Number(req.body?.durationSeconds);
 
         if (
@@ -560,9 +537,9 @@ router.post('/economy/start', async (req, res) => {
                     playerId,
                     durationSeconds,
                     baseBalance,
-                    config.interest_rate,
-                    config.compound_seconds,
-                    config.plot_interval_seconds,
+                    ECONOMY_DEFAULTS.interest_rate,
+                    ECONOMY_DEFAULTS.compound_seconds,
+                    ECONOMY_DEFAULTS.plot_interval_seconds,
                     durationSeconds
                 ]
             );
@@ -672,6 +649,8 @@ router.post('/economy/current', async (req, res) => {
                 success: true,
                 playerId,
                 sessionId: Number(session.id),
+                gameSessionId: Number(session.game_session_id),
+                baseBalance: Number(session.base_balance),
                 interestMode: session.interest_mode || 'fixed',
                 collatzCurrentRate: Number(session.collatz_current_rate || 0),
                 status: 'settled',
@@ -701,6 +680,7 @@ router.post('/economy/current', async (req, res) => {
             success: true,
             playerId,
             sessionId: Number(session.id),
+            gameSessionId: Number(session.game_session_id),
                 interestMode: session.interest_mode || 'fixed',
                 collatzCurrentRate: Number(session.collatz_current_rate || 0),
             status: session.status,
@@ -1246,6 +1226,9 @@ router.post('/economy/collatz/state', async (req, res) => {
             status: session.status,
             elapsedSeconds,
             balance,
+            initialBalance: session.base_balance == null
+                ? null
+                : Number(session.base_balance),
             currentRate: periods.length
                 ? Number(periods[periods.length - 1].rate_percent)
                 : Number(session.collatz_current_rate ?? 6.25),

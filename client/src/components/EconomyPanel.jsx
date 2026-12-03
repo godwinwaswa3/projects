@@ -14,8 +14,7 @@ import {
 import {
   getEconomyConfig,
   getCurrentEconomy,
-  getEconomySnapshots,
-  saveEconomySnapshot
+  getCollatzRateState
 } from '../api/api'
 
 ChartJS.register(
@@ -51,22 +50,24 @@ function formatTime(seconds) {
 function EconomyPanel() {
   const [config, setConfig] = useState(null)
   const [session, setSession] = useState(null)
-  const [snapshots, setSnapshots] = useState([])
+  const [collatzPeriods, setCollatzPeriods] = useState([])
 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [remaining, setRemaining] = useState(0)
 
-  const snapshotBucketRef = useRef(null)
   const refreshingRef = useRef(false)
 
-  const loadSnapshots = useCallback(async (sessionId) => {
+  const loadCollatzHistory = useCallback(async (sessionId) => {
     try {
-      const response = await getEconomySnapshots(sessionId)
+      const response = await getCollatzRateState(sessionId)
+      const data = response?.data || response
 
-      setSnapshots(response.snapshots || [])
+      if (data?.success !== false) {
+        setCollatzPeriods(Array.isArray(data?.periods) ? data.periods : [])
+      }
     } catch (error) {
-      console.error('Economy snapshots:', error)
+      console.error('Collatz history:', error)
     }
   }, [])
 
@@ -81,13 +82,18 @@ function EconomyPanel() {
       setSession(response)
       setError('')
 
-      if (response.sessionId) {
-        await loadSnapshots(response.sessionId)
+      if (
+        response.sessionId &&
+        response.interestMode === 'collatz'
+      ) {
+        await loadCollatzHistory(response.sessionId)
+      } else {
+        setCollatzPeriods([])
       }
     } catch (error) {
       if (error.message === 'No economy session found') {
         setSession(null)
-        setSnapshots([])
+        setCollatzPeriods([])
         setError('')
       } else {
         setError(error.message || 'Unable to load economy session')
@@ -96,7 +102,7 @@ function EconomyPanel() {
       refreshingRef.current = false
       setLoading(false)
     }
-  }, [loadSnapshots])
+  }, [loadCollatzHistory])
 
   useEffect(() => {
     async function initialize() {
@@ -144,54 +150,42 @@ function EconomyPanel() {
     return () => clearInterval(interval)
   }, [session])
 
-  // Save periodic chart snapshots according to the server's plot interval.
-  useEffect(() => {
-    if (!session || session.status !== 'active') return
 
-    const plotInterval = Number(
-      session.config?.plotIntervalSeconds ||
-      config?.plotIntervalSeconds ||
-      config?.plot_interval_seconds ||
-      60
+
+  // Chart persisted balances recorded by the Collatz engine.
+  const orderedPeriods = [...collatzPeriods]
+    .filter(period =>
+      Number.isFinite(Number(period.periodIndex)) &&
+      Number.isFinite(Number(period.balanceAfter))
     )
+    .sort((a, b) => Number(a.periodIndex) - Number(b.periodIndex))
 
-    if (!Number.isFinite(plotInterval) || plotInterval <= 0) {
-      return
-    }
-
-    const elapsed = Number(session.elapsedSeconds || 0)
-    const currentBucket = Math.floor(elapsed / plotInterval)
-
-    if (currentBucket <= 0) return
-
-    if (snapshotBucketRef.current === currentBucket) {
-      return
-    }
-
-    snapshotBucketRef.current = currentBucket
-
-    saveEconomySnapshot(session.sessionId)
-      .then(() => loadSnapshots(session.sessionId))
-      .catch(error => {
-        console.error('Snapshot save failed:', error)
-      })
-  }, [session, config, loadSnapshots])
+  const plotInterval = Number(
+    session?.config?.plotIntervalSeconds ||
+    config?.plotIntervalSeconds ||
+    config?.plot_interval_seconds ||
+    5
+  )
 
   const chartData = {
-    labels: snapshots.map(snapshot =>
-      formatTime(snapshot.elapsedSeconds)
-    ),
-
     datasets: [
       {
-        label: 'Economy Balance',
-        data: snapshots.map(snapshot => snapshot.amount),
-
-        borderWidth: 2,
-        tension: 0.35,
-
+        label: 'Collatz Recorded Balance',
+        data: orderedPeriods.map(period => ({
+          x: Number(period.periodIndex) * plotInterval,
+          y: Number(period.balanceAfter)
+        })),
+        parsing: false,
+        showLine: true,
+        borderColor: '#38bdf8',
+        backgroundColor: '#38bdf8',
+        borderWidth: 2.5,
+        tension: 0,
         pointRadius: 3,
-        pointHoverRadius: 6
+        pointHoverRadius: 7,
+        pointBackgroundColor: '#f59e0b',
+        pointBorderColor: '#ffffff',
+        pointBorderWidth: 1
       }
     ]
   }
@@ -199,41 +193,71 @@ function EconomyPanel() {
   const chartOptions = {
     responsive: true,
     maintainAspectRatio: false,
-
     interaction: {
       intersect: false,
-      mode: 'index'
+      mode: 'nearest'
     },
-
     plugins: {
       legend: {
-        display: true
+        display: true,
+        labels: {
+          color: '#e2e8f0'
+        }
       },
-
       tooltip: {
         callbacks: {
+          title(items) {
+            const seconds = Number(items[0]?.parsed.x || 0)
+            const hours = Math.floor(seconds / 3600)
+            const minutes = Math.floor((seconds % 3600) / 60)
+            const remainingSeconds = Math.floor(seconds % 60)
+
+            return [
+              hours,
+              minutes,
+              remainingSeconds
+            ].map(value => String(value).padStart(2, '0')).join(':')
+          },
           label(context) {
             return `Balance: ${formatMoney(context.parsed.y)}`
           }
         }
       }
     },
-
     scales: {
       x: {
+        type: 'linear',
         title: {
           display: true,
-          text: 'Elapsed time'
+          text: 'Elapsed session time (seconds)',
+          color: '#e2e8f0'
+        },
+        ticks: {
+          color: '#cbd5e1',
+          callback(value) {
+            return formatTime(Number(value))
+          }
+        },
+        grid: {
+          color: 'rgba(148, 163, 184, 0.15)'
         }
       },
-
       y: {
+        type: 'linear',
+        title: {
+          display: true,
+          text: 'Economy balance',
+          color: '#e2e8f0'
+        },
         beginAtZero: false,
-
         ticks: {
+          color: '#cbd5e1',
           callback(value) {
             return Number(value).toLocaleString()
           }
+        },
+        grid: {
+          color: 'rgba(148, 163, 184, 0.18)'
         }
       }
     }
@@ -241,6 +265,15 @@ function EconomyPanel() {
 
   const active = session?.status === 'active'
   const settled = session?.status === 'settled'
+
+  const baseBalance = Number(
+    session?.baseBalance ?? session?.config?.initialBalance ?? 0
+  )
+  const endingBalance = Number(
+    session?.finalBalance ?? session?.balance ?? 0
+  )
+  const profitLoss = endingBalance - baseBalance
+
 
   return (
     <section className="economy-panel">
@@ -304,101 +337,40 @@ function EconomyPanel() {
 
         <>
 
-          <div className="economy-status-row">
+          <div className="economy-session-details">
+            <div style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap'}}>
+              <div style={{display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap'}}>
+                <span>ECONOMY SESSION ID</span>
+                <strong>{session.sessionId}</strong>
+                <span style={{
+                  color: profitLoss > 0 ? '#22c55e' : profitLoss < 0 ? '#ef4444' : '#cbd5e1',
+                  fontWeight: 700
+                }}>
+                  {profitLoss > 0
+                    ? `Profit: +${formatMoney(profitLoss)}`
+                    : profitLoss < 0
+                      ? `Loss: ${formatMoney(Math.abs(profitLoss))}`
+                      : 'Break-even'}
+                </span>
+              </div>
 
-            <span className="economy-status-label">
-              SESSION STATUS
-            </span>
-
-            <span
-              className={`economy-status ${
-                active
-                  ? 'economy-status-active'
-                  : settled
-                    ? 'economy-status-settled'
-                    : ''
-              }`}
-            >
-              {session.status?.toUpperCase()}
-            </span>
-
-          </div>
-
-          <div className="economy-balance-card">
-
-            <span className="economy-balance-label">
-              {settled
-                ? 'FINAL BALANCE'
-                : 'CURRENT BALANCE'}
-            </span>
-
-            <strong className="economy-balance">
-              {formatMoney(
-                settled
-                  ? session.finalBalance ?? session.balance
-                  : session.balance
-              )}
-            </strong>
-
-            <span className="economy-currency">
-              Economy Units
-            </span>
-
-          </div>
-
-          <div className="economy-metrics">
-
-            <div className="economy-metric">
-
-              <span>INITIAL BALANCE</span>
-
-              <strong>
-                {formatMoney(
-                  session.baseBalance ??
-                  session.config?.initialBalance
-                )}
-              </strong>
-
-            </div>
-
-            <div className="economy-metric">
-
-              <span>SESSION DURATION</span>
-
-              <strong>
-                {formatTime(session.durationSeconds)}
-              </strong>
-
-            </div>
-
-            <div className="economy-metric">
-
-              <span>
-                {active ? 'TIME REMAINING' : 'TIME ELAPSED'}
+              <span style={{
+                padding: '5px 11px',
+                borderRadius: '999px',
+                fontSize: '12px',
+                fontWeight: 700,
+                background: active ? 'rgba(34,197,94,0.16)' : 'rgba(148,163,184,0.18)',
+                color: active ? '#4ade80' : '#cbd5e1',
+                border: `1px solid ${active ? '#22c55e' : '#64748b'}`
+              }}>
+                {(session.status || 'unknown').toUpperCase()}
               </span>
-
-              <strong>
-                {active
-                  ? formatTime(remaining)
-                  : formatTime(session.elapsedSeconds)}
-              </strong>
-
             </div>
 
-            <div className="economy-metric">
-
-              <span>INTEREST RATE</span>
-
-              <strong>
-                {Number(
-                  session.config?.interestRate ??
-                  config?.interestRate ??
-                  0
-                ) * 100}%
-              </strong>
-
+            <div style={{display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginTop: '10px'}}>
+              
+              <strong>{session.gameSessionId ?? ''}</strong>
             </div>
-
           </div>
 
           <div className="economy-chart-section">
@@ -410,12 +382,12 @@ function EconomyPanel() {
                   PERFORMANCE
                 </span>
 
-                <h3>Growth trajectory</h3>
+                
               </div>
 
             </div>
 
-            {snapshots.length > 0 ? (
+            {collatzPeriods.length > 0 ? (
 
               <div className="economy-chart">
 
@@ -429,24 +401,14 @@ function EconomyPanel() {
             ) : (
 
               <div className="economy-chart-empty">
-                Waiting for growth snapshots...
+                Waiting for Collatz rate records...
               </div>
 
             )}
 
           </div>
 
-          <div className="economy-session-details">
 
-            <span>
-              SESSION ID
-            </span>
-
-            <strong>
-              {session.sessionId}
-            </strong>
-
-          </div>
 
         </>
 

@@ -145,14 +145,47 @@ export function signout() {
   })
 }
 
-// FINANCIAL WALLET
+// FINANCIAL WALLETS
 
 export function getWallet() {
   return apiRequest('/api/wallet')
 }
 
-export function getWalletTransactions(limit = 50) {
-  const params = new URLSearchParams({ limit: String(limit) })
+export function createWallet(wallet_type, wallet_name) {
+  return apiRequest('/api/wallet', {
+    method: 'POST',
+    body: JSON.stringify({ wallet_type, wallet_name })
+  })
+}
+
+export function depositRealWallet(walletId, amount, idempotencyKey) {
+  return apiRequest('/api/wallet/deposit', {
+    method: 'POST',
+    body: JSON.stringify({
+      wallet_id: walletId,
+      amount,
+      idempotency_key: idempotencyKey
+    })
+  })
+}
+
+export function transferWallet(fromWalletId, toWalletId, amount, idempotencyKey) {
+  return apiRequest('/api/wallet/transfer', {
+    method: 'POST',
+    body: JSON.stringify({
+      from_wallet_id: fromWalletId,
+      to_wallet_id: toWalletId,
+      amount,
+      idempotency_key: idempotencyKey
+    })
+  })
+}
+
+export function getWalletTransactions(walletId, limit = 50) {
+  const params = new URLSearchParams({
+    wallet_id: walletId,
+    limit: String(limit)
+  })
   return apiRequest(`/api/wallet/transactions?${params.toString()}`)
 }
 
@@ -182,10 +215,38 @@ export function claimMilestone(value) {
   })
 }
 
-export function startGameSession(initialAmount) {
+export function startGameSession(
+  initialAmount,
+  walletId,
+  tradingPosition,
+  commitmentId,
+  clientSeed,
+  riskPercent = 12
+) {
   return apiRequest('/api/credits/game/start', {
     method: 'POST',
-    body: JSON.stringify({ initialAmount })
+    body: JSON.stringify({
+      initialAmount,
+      wallet_id: walletId,
+      tradingPosition,
+      commitmentId,
+      clientSeed,
+      riskPercent
+    })
+  })
+}
+
+export function recordMergeEvent(sessionId, eventId, mergedTile) {
+  return apiRequest('/api/credits/game/merge-events', {
+    method: 'POST',
+    body: JSON.stringify({ sessionId, eventId, mergedTile })
+  })
+}
+
+export function recordMoveEvent(sessionId, eventId, mergeCount) {
+  return apiRequest('/api/credits/game/move-events', {
+    method: 'POST',
+    body: JSON.stringify({ sessionId, eventId, mergeCount })
   })
 }
 
@@ -326,5 +387,59 @@ export function getCollatzRateState(sessionId) {
   return apiRequest('/api/features/economy/collatz/state', {
     method: 'POST',
     body: JSON.stringify({ sessionId })
+  });
+}
+
+// ===== PROVABLY FAIR API =====
+
+export async function createFairnessCommitment() {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+
+  try {
+    return await apiRequest('/api/credits/game/fairness/commit', {
+      method: 'POST',
+      signal: controller.signal
+    });
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      throw new Error(
+        'Fairness commitment timed out after 15 seconds. Check the backend and database.'
+      );
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export function generateClientSeed() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+
+  return Array.from(
+    bytes,
+    byte => byte.toString(16).padStart(2, '0')
+  ).join('');
+}
+
+export function startProvablyFairGameSession(
+  initialAmount,
+  walletId,
+  tradingPosition,
+  commitmentId,
+  clientSeed,
+  riskPercent = 12
+) {
+  return apiRequest('/api/credits/game/start', {
+    method: 'POST',
+    body: JSON.stringify({
+      initialAmount,
+      wallet_id: walletId,
+      tradingPosition,
+      commitmentId,
+      clientSeed,
+      riskPercent
+    })
   });
 }

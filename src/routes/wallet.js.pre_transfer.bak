@@ -1,0 +1,181 @@
+const express = require('express');
+const { v4: uuidv4 } = require('uuid');
+const pool = require('../db');
+
+const router = express.Router();
+const DEMO_STARTING_BALANCE = 10000;
+
+router.get('/', async (req, res) => {
+  try {
+    const [wallets] = await pool.execute(
+      `SELECT id, player_id, wallet_type, wallet_name,
+              balance, currency, status, created_at, updated_at
+       FROM player_wallets
+       WHERE player_id = ?
+       ORDER BY created_at DESC`,
+      [req.playerId]
+    );
+
+    return res.json({ success: true, wallets });
+  } catch (err) {
+    console.error('List wallets error:', err);
+    return res.status(500).json({
+      success: false, message: 'Could not retrieve wallets'
+    });
+  }
+});
+
+router.post('/', async (req, res) => {
+  const type = String(req.body?.wallet_type || '').toLowerCase();
+  const name = String(req.body?.wallet_name || '').trim();
+
+  if (!['demo', 'real'].includes(type)) {
+    return res.status(400).json({
+      success: false, message: 'Wallet type must be demo or real'
+    });
+  }
+
+  if (!name || name.length > 80) {
+    return res.status(400).json({
+      success: false, message: 'Wallet name must be 1-80 characters'
+    });
+  }
+
+  const connection = await pool.getConnection();
+
+  try {
+    await connection.beginTransaction();
+
+    // Serialize wallet creation requests for this player.
+    await connection.execute(
+      `SELECT id FROM players WHERE id = ? FOR UPDATE`,
+      [req.playerId]
+    );
+
+    if (type === 'demo') {
+      const [existingDemoWallets] = await connection.execute(
+        `SELECT id
+         FROM player_wallets
+         WHERE player_id = ?
+           AND wallet_type = 'demo'
+         LIMIT 1`,
+        [req.playerId]
+      );
+
+      if (existingDemoWallets.length) {
+        await connection.rollback();
+
+        return res.status(409).json({
+          success: false,
+          message: 'You already have a DEMO wallet. You can only create one.'
+        });
+      }
+    }
+
+    const walletId = uuidv4();
+    const startingBalance = type === 'demo' ? DEMO_STARTING_BALANCE : 0;
+
+    await connection.execute(
+      `INSERT INTO player_wallets
+        (id, player_id, wallet_type, wallet_name, balance, currency, status)
+       VALUES (?, ?, ?, ?, ?, 'KES', 'active')`,
+      [walletId, req.playerId, type, name, startingBalance]
+    );
+
+    if (type === 'demo') {
+      await connection.execute(
+        `INSERT INTO wallet_transactions
+          (id, wallet_id, transaction_type, amount,
+           balance_before, balance_after, reference_id,
+           description, status)
+         VALUES (?, ?, 'deposit', ?, 0, ?, ?, ?, 'completed')`,
+        [
+          uuidv4(),
+          walletId,
+          startingBalance,
+          startingBalance,
+          `demo_initial_${walletId}`,
+          'Initial demo wallet funds'
+        ]
+      );
+    }
+
+    await connection.commit();
+
+    return res.status(201).json({
+      success: true,
+      wallet: {
+        id: walletId,
+        player_id: req.playerId,
+        wallet_type: type,
+        wallet_name: name,
+        balance: startingBalance,
+        currency: 'KES',
+        status: 'active'
+      }
+    });
+  } catch (err) {
+    await connection.rollback();
+    console.error('Create wallet error:', err);
+
+    return res.status(500).json({
+      success: false, message: 'Could not create wallet'
+    });
+  } finally {
+    connection.release();
+  }
+});
+
+router.get('/transactions', async (req, res) => {
+  try {
+    const walletId = String(req.query.wallet_id || '');
+
+    if (!walletId) {
+      return res.status(400).json({
+        success: false, message: 'wallet_id is required'
+      });
+    }
+
+    const [wallets] = await pool.execute(
+      `SELECT id, wallet_type, wallet_name, balance, currency
+       FROM player_wallets
+       WHERE id = ? AND player_id = ?`,
+      [walletId, req.playerId]
+    );
+
+    if (!wallets.length) {
+      return res.status(404).json({
+        success: false, message: 'Wallet not found'
+      });
+    }
+
+    const requestedLimit = Number.parseInt(req.query.limit, 10);
+    const limit = Number.isInteger(requestedLimit)
+      ? Math.min(Math.max(requestedLimit, 1), 100)
+      : 50;
+
+    const [transactions] = await pool.execute(
+      `SELECT id, transaction_type, amount,
+              balance_before, balance_after,
+              reference_id, description, status, created_at
+       FROM wallet_transactions
+       WHERE wallet_id = ?
+       ORDER BY created_at DESC
+       LIMIT ?`,
+      [walletId, limit]
+    );
+
+    return res.json({
+      success: true,
+      wallet: wallets[0],
+      transactions
+    });
+  } catch (err) {
+    console.error('Wallet transaction history error:', err);
+    return res.status(500).json({
+      success: false, message: 'Could not retrieve transactions'
+    });
+  }
+});
+
+module.exports = router;
