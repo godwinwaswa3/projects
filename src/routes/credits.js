@@ -4,9 +4,13 @@ const crypto = require('crypto');
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const pool = require('../db');
+const { recordNativeTokenMarketPrice } = require('../services/native-token-market');
 const { processCollatzPeriods } = require('../services/collatz-engine');
 const { lockDrnCollateralForGame } = require('../services/drn-house-reserve');
-const { releaseDrnCollateralForGame } = require('../services/drn-house-reserve');
+const {
+  releaseDrnCollateralForGame,
+  payDrnCollateralForGame
+} = require('../services/drn-house-reserve');
 
 const router = express.Router();
 
@@ -2405,109 +2409,256 @@ router.post('/score-bonus', async (req, res) => {
       throw new Error('Final payout exceeds this game maximum reservation.');
     }
 
-    if (payoutCents > treasuryBalanceCents ||
-        reservedCents > treasuryReservedCents) {
-      throw new Error('House treasury cannot cover this reserved payout.');
+    if (reservedCents > treasuryReservedCents) {
+      throw new Error('House treasury reservation accounting is inconsistent.');
     }
 
-    const [treasuryDebit] = await conn.execute(
-      `UPDATE house_treasury_wallets
-       SET balance = balance - CAST(? AS DECIMAL(18,2)),
-           reserved_balance = reserved_balance - CAST(? AS DECIMAL(18,2))
-       WHERE currency = ?
-         AND wallet_type = ?
-         AND balance >= CAST(? AS DECIMAL(18,2))
-         AND reserved_balance >= CAST(? AS DECIMAL(18,2))`,
-      [
-        economyReturn,
-        reservation.reserved_amount,
-        wallet.currency,
-        wallet.wallet_type,
-        economyReturn,
-        reservation.reserved_amount
-      ]
-    );
+    const isProfitable =
+      finalBalanceCents > treasuryCents(String(economy.base_balance));
 
-    if (treasuryDebit.affectedRows !== 1) {
-      throw new Error('House treasury debit failed.');
+    let drnReward = null;
+    let payoutCurrency = 'KES';
+
+    if (isProfitable) {
+      // A DRN-paid win releases the KES reservation without debiting KES.
+      const [kesRelease] = await conn.execute(
+        `UPDATE house_treasury_wallets
+            SET reserved_balance = reserved_balance - ?
+          WHERE currency = ?
+            AND wallet_type = ?
+            AND reserved_balance >= ?`,
+        [
+          reservation.reserved_amount,
+          wallet.currency,
+          wallet.wallet_type,
+          reservation.reserved_amount
+        ]
+      );
+
+      if (kesRelease.affectedRows !== 1) {
+        throw new Error('Could not release the KES reservation for DRN payout.');
+      }
+
+      const [reservationReleased] = await conn.execute(
+        `UPDATE house_treasury_reservations
+            SET status = 'released',
+                actual_payout = 0
+          WHERE id = ?
+            AND status = 'reserved'`,
+        [reservation.id]
+      );
+
+      if (reservationReleased.affectedRows !== 1) {
+        throw new Error('Could not release the KES payout reservation.');
+      }
+
+      // Zero-value marker preserves the existing duplicate-settlement guard.
+      await conn.execute(
+        `INSERT INTO house_treasury_transactions (
+           id, currency, wallet_type, entry_type, amount,
+           balance_before, balance_after, reference_id, description
+         ) VALUES (?, ?, ?, 'settlement_out', 0, ?, ?, ?, ?)`,
+        [
+          crypto.randomUUID(),
+          wallet.currency,
+          wallet.wallet_type,
+          String(treasuryRows[0].balance),
+          String(treasuryRows[0].balance),
+          sessionId,
+          'KES payout was zero; profitable game reward settled in backed DRN'
+        ]
+      );
+
+      payoutCurrency = 'DRN';
+    } else {
+      // Losses and break-even sessions retain the original KES settlement.
+      if (payoutCents > treasuryBalanceCents) {
+        throw new Error('House treasury cannot cover this reserved payout.');
+      }
+
+      const [treasuryDebit] = await conn.execute(
+        `UPDATE house_treasury_wallets
+         SET balance = balance - CAST(? AS DECIMAL(18,2)),
+             reserved_balance = reserved_balance - CAST(? AS DECIMAL(18,2))
+         WHERE currency = ?
+           AND wallet_type = ?
+           AND balance >= CAST(? AS DECIMAL(18,2))
+           AND reserved_balance >= CAST(? AS DECIMAL(18,2))`,
+        [
+          economyReturn,
+          reservation.reserved_amount,
+          wallet.currency,
+          wallet.wallet_type,
+          economyReturn,
+          reservation.reserved_amount
+        ]
+      );
+
+      if (treasuryDebit.affectedRows !== 1) {
+        throw new Error('House treasury debit failed.');
+      }
+
+      const [treasuryAfterRows] = await conn.execute(
+        `SELECT balance FROM house_treasury_wallets
+         WHERE currency = ? AND wallet_type = ?`,
+        [wallet.currency, wallet.wallet_type]
+      );
+
+      const [reservationSettled] = await conn.execute(
+        `UPDATE house_treasury_reservations
+         SET status = 'settled', actual_payout = ?
+         WHERE id = ? AND status = 'reserved'`,
+        [economyReturn, reservation.id]
+      );
+
+      if (reservationSettled.affectedRows !== 1) {
+        throw new Error('Could not mark treasury reservation as settled.');
+      }
+
+      await conn.execute(
+        `INSERT INTO house_treasury_transactions (
+           id, currency, wallet_type, entry_type, amount,
+           balance_before, balance_after, reference_id, description
+         ) VALUES (?, ?, ?, 'settlement_out', ?, ?, ?, ?, ?)`,
+        [
+          crypto.randomUUID(),
+          wallet.currency,
+          wallet.wallet_type,
+          economyReturn,
+          treasuryBefore.toFixed(2),
+          String(treasuryAfterRows[0].balance),
+          sessionId,
+          'Final compounded balance paid from house treasury to player'
+        ]
+      );
     }
 
-    const [treasuryAfterRows] = await conn.execute(
-      `SELECT balance FROM house_treasury_wallets
-       WHERE currency = ? AND wallet_type = ?`,
-      [wallet.currency, wallet.wallet_type]
+
+    // Carry unsold DRN and its remaining cost basis back to player inventory.
+    // No AMM trade occurs during settlement.
+    const [marketPositions] = await conn.execute(
+      `SELECT id, wallet_type, drn_balance,
+              drn_cost_basis_remaining, status, inventory_loaded
+         FROM game_market_positions
+        WHERE game_session_id = ? AND player_id = ?
+        FOR UPDATE`,
+      [sessionId, playerId]
     );
 
-    const [reservationSettled] = await conn.execute(
-      `UPDATE house_treasury_reservations
-       SET status = 'settled', actual_payout = ?
-       WHERE id = ? AND status = 'reserved'`,
-      [economyReturn, reservation.id]
-    );
+    if (marketPositions.length && marketPositions[0].status === 'active') {
+      const position = marketPositions[0];
 
-    if (reservationSettled.affectedRows !== 1) {
-      throw new Error('Could not mark treasury reservation as settled.');
+      if (Number(position.inventory_loaded) !== 1) {
+        throw new Error('Cannot settle a game whose DRN inventory was not loaded');
+      }
+
+      await conn.execute(
+        `INSERT IGNORE INTO player_drn_inventory
+           (player_id, wallet_type, currency)
+         VALUES (?, ?, 'KES')`,
+        [playerId, position.wallet_type]
+      );
+
+      const [inventoryRows] = await conn.execute(
+        `SELECT id, active_game_session_id
+           FROM player_drn_inventory
+          WHERE player_id = ? AND wallet_type = ? AND currency = 'KES'
+          FOR UPDATE`,
+        [playerId, position.wallet_type]
+      );
+
+      if (!inventoryRows.length ||
+          inventoryRows[0].active_game_session_id !== sessionId) {
+        throw new Error('Persistent DRN inventory reservation mismatch');
+      }
+
+      const [carried] = await conn.execute(
+        `UPDATE player_drn_inventory
+            SET drn_balance = drn_balance + ?,
+                cost_basis_remaining =
+                  cost_basis_remaining + ?,
+                active_game_session_id = NULL
+          WHERE id = ? AND active_game_session_id = ?`,
+        [
+          position.drn_balance,
+          position.drn_cost_basis_remaining,
+          inventoryRows[0].id,
+          sessionId
+        ]
+      );
+
+      if (carried.affectedRows !== 1) {
+        throw new Error('Could not carry DRN inventory forward');
+      }
+
+      // Preserve the session's closing DRN balance and cost basis for history.
+      const [closed] = await conn.execute(
+        `UPDATE game_market_positions
+            SET status = 'settled'
+          WHERE id = ? AND status = 'active'`,
+        [position.id]
+      );
+
+      if (closed.affectedRows !== 1) {
+        throw new Error('Could not close game market position');
+      }
     }
 
-    await conn.execute(
-      `INSERT INTO house_treasury_transactions (
-         id, currency, wallet_type, entry_type, amount,
-         balance_before, balance_after, reference_id, description
-       ) VALUES (?, ?, ?, 'settlement_out', ?, ?, ?, ?, ?)`,
-      [
-        crypto.randomUUID(),
-        wallet.currency,
-        wallet.wallet_type,
-        economyReturn,
-        treasuryBefore.toFixed(2),
-        String(treasuryAfterRows[0].balance),
-        sessionId,
-        'Final compounded balance paid from house treasury to player'
-      ]
-    );
+    if (isProfitable) {
+      // Existing session DRN has now been carried into persistent inventory.
+      // Pay the full final KES value from the reserved house DRN collateral.
+      drnReward = await payDrnCollateralForGame(conn, {
+        gameSessionId: sessionId,
+        playerId,
+        walletType: wallet.wallet_type,
+        kesValue: economyReturn
+      });
+    } else {
+      await releaseDrnCollateralForGame(conn, {
+        gameSessionId: sessionId,
+        actualKesPayout: economyReturn,
+        finalStatus: 'settled'
+      });
+    }
 
-    // Release DRN collateral atomically with the KES settlement.
-    await releaseDrnCollateralForGame(conn, {
-      gameSessionId: sessionId,
-      actualKesPayout: economyReturn,
-      finalStatus: 'settled'
-    });
+    let walletBalance = Number(wallet.balance);
 
+    if (!isProfitable) {
+      const [balanceRows] = await conn.execute(
+        `SELECT CAST(balance + ? AS DECIMAL(18,2)) AS balance_after
+         FROM player_wallets
+         WHERE id = ?`,
+        [economyReturn, wallet.id]
+      );
 
-    const [balanceRows] = await conn.execute(
-      `SELECT CAST(balance + ? AS DECIMAL(18,2)) AS balance_after
-       FROM player_wallets
-       WHERE id = ?`,
-      [economyReturn, wallet.id]
-    );
+      const balanceBefore = wallet.balance;
+      const balanceAfter = balanceRows[0].balance_after;
 
-    const balanceBefore = wallet.balance;
-    const balanceAfter = balanceRows[0].balance_after;
+      await conn.execute(
+        `INSERT INTO wallet_transactions (
+           id, wallet_id, transaction_type, amount,
+           balance_before, balance_after, reference_id,
+           description, status
+         )
+         VALUES (?, ?, 'economy_return', ?, ?, ?, ?, ?, 'completed')`,
+        [
+          crypto.randomUUID(),
+          wallet.id,
+          economyReturn,
+          balanceBefore,
+          balanceAfter,
+          sessionId,
+          'Final compounded balance returned from completed game economy'
+        ]
+      );
 
-    await conn.execute(
-      `INSERT INTO wallet_transactions (
-         id, wallet_id, transaction_type, amount,
-         balance_before, balance_after, reference_id,
-         description, status
-       )
-       VALUES (?, ?, 'economy_return', ?, ?, ?, ?, ?, 'completed')`,
-      [
-        crypto.randomUUID(),
-        wallet.id,
-        economyReturn,
-        balanceBefore,
-        balanceAfter,
-        sessionId,
-        'Final compounded balance returned from completed game economy'
-      ]
-    );
+      await conn.execute(
+        'UPDATE player_wallets SET balance = ? WHERE id = ?',
+        [balanceAfter, wallet.id]
+      );
 
-    await conn.execute(
-      'UPDATE player_wallets SET balance = ? WHERE id = ?',
-      [balanceAfter, wallet.id]
-    );
-
-    const walletBalance = Number(balanceAfter);
+      walletBalance = Number(balanceAfter);
+    }
 
 
     // 6. Commit the economy settlement and wallet return first.
@@ -2545,6 +2696,10 @@ router.post('/score-bonus', async (req, res) => {
       bonus,
       credits: newCredits,
       economyReturn: Number(economyReturn),
+      payoutCurrency,
+      kesPayout: isProfitable ? 0 : Number(economyReturn),
+      drnPayout: drnReward ? Number(drnReward.drnAmount) : 0,
+      exchangeRate: drnReward ? Number(drnReward.kesPerDrn) : null,
       walletBalance,
       seedRevealed
     });
@@ -2813,8 +2968,30 @@ router.post('/game/merge-events', async (req, res) => {
 
 
 // Record every successful board move for gameplay-driven rate smoothing.
+
 router.post('/game/move-events', async (req, res) => {
   let conn;
+  let transactionStarted = false;
+
+  const units = (value, decimals) => {
+    const text = String(value ?? '0').trim();
+    const match = /^(\d+)(?:\.(\d+))?$/.exec(text);
+    if (!match) throw new Error('Invalid decimal value');
+    return BigInt(match[1]) * (10n ** BigInt(decimals)) +
+      BigInt(((match[2] || '').slice(0, decimals)).padEnd(decimals, '0') || '0');
+  };
+
+  const fmt = (value, decimals) => {
+    const negative = value < 0n;
+    const n = negative ? -value : value;
+    const scale = 10n ** BigInt(decimals);
+    return `${negative ? '-' : ''}${n / scale}.${String(n % scale).padStart(decimals, '0')}`;
+  };
+
+  const minBig = (...values) => values.reduce((a, b) => a < b ? a : b);
+  const price = (kes, drn) => drn > 0n
+    ? ((Number(kes) / 100) / (Number(drn) / 1e8)).toFixed(12)
+    : null;
 
   try {
     const playerId =
@@ -2824,28 +3001,33 @@ router.post('/game/move-events', async (req, res) => {
       req.auth?.playerId ||
       req.player?.id;
 
-    const { sessionId, eventId, mergeCount } = req.body || {};
+    const { sessionId, eventId, mergeCount, mergedTiles = [] } = req.body || {};
 
-    if (!playerId || !sessionId || !eventId ||
-        !Number.isInteger(mergeCount) || mergeCount < 0 || mergeCount > 64) {
+    const uuidPattern =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+    if (!playerId || !uuidPattern.test(String(sessionId || '')) ||
+        !uuidPattern.test(String(eventId || '')) ||
+        !Number.isInteger(mergeCount) || mergeCount < 0 || mergeCount > 64 ||
+        !Array.isArray(mergedTiles) || mergedTiles.length !== mergeCount ||
+        mergedTiles.some(v => !Number.isSafeInteger(v) || v < 2)) {
       return res.status(400).json({
         success: false,
         message: 'Invalid move-event payload'
       });
     }
 
-    const uuidPattern =
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-    if (!uuidPattern.test(sessionId) || !uuidPattern.test(eventId)) {
+    const mergeValue = mergedTiles.reduce((sum, value) => sum + value, 0);
+    if (!Number.isSafeInteger(mergeValue)) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid session or event ID'
+        message: 'Invalid merged tile total'
       });
     }
 
     conn = await pool.getConnection();
     await conn.beginTransaction();
+    transactionStarted = true;
 
     const [games] = await conn.execute(
       `SELECT id, completed_at
@@ -2857,6 +3039,7 @@ router.post('/game/move-events', async (req, res) => {
 
     if (!games.length || games[0].completed_at) {
       await conn.rollback();
+      transactionStarted = false;
       return res.status(404).json({
         success: false,
         message: 'Active game session not found'
@@ -2873,6 +3056,7 @@ router.post('/game/move-events', async (req, res) => {
     if (duplicates.length) {
       if (Number(duplicates[0].merge_count) !== mergeCount) {
         await conn.rollback();
+        transactionStarted = false;
         return res.status(409).json({
           success: false,
           message: 'Move event ID already used with different data'
@@ -2880,6 +3064,7 @@ router.post('/game/move-events', async (req, res) => {
       }
 
       await conn.commit();
+      transactionStarted = false;
       return res.json({
         success: true,
         duplicate: true,
@@ -2889,19 +3074,21 @@ router.post('/game/move-events', async (req, res) => {
 
     const [economies] = await conn.execute(
       `SELECT id, gas_balance, gas_consumed, started_at,
-              last_gas_update, expires_at
+              last_gas_update, expires_at, current_balance, base_balance
          FROM economy_sessions
         WHERE game_session_id = ?
           AND player_id = ?
           AND status = 'active'
           AND interest_mode = 'collatz'
         ORDER BY id DESC
-        LIMIT 1`,
+        LIMIT 1
+        FOR UPDATE`,
       [sessionId, playerId]
     );
 
     if (!economies.length) {
       await conn.rollback();
+      transactionStarted = false;
       return res.status(409).json({
         success: false,
         message: 'No active Collatz economy session'
@@ -2964,23 +3151,427 @@ router.post('/game/move-events', async (req, res) => {
       [sessionId, eventId, moveSequence, mergeCount, periodIndex]
     );
 
+    // Position and reservation are scoped to the same game and environment.
+    const [reservations] = await conn.execute(
+      `SELECT currency, wallet_type, payout_cap, status
+         FROM house_treasury_reservations
+        WHERE game_session_id = ?
+        FOR UPDATE`,
+      [sessionId]
+    );
+
+    let tradeSide = 'none';
+    let kesAmount = 0n;
+    let drnAmount = 0n;
+    let priceBefore = null;
+    let priceAfter = null;
+
+    if (reservations.length && reservations[0].status === 'reserved' &&
+        reservations[0].currency === 'KES') {
+      const reservation = reservations[0];
+      const walletType = reservation.wallet_type;
+
+      await conn.execute(
+        `INSERT IGNORE INTO game_market_positions
+           (game_session_id, player_id, wallet_type, currency)
+         VALUES (?, ?, ?, 'KES')`,
+        [sessionId, playerId, walletType]
+      );
+
+      const [positions] = await conn.execute(
+        `SELECT *
+           FROM game_market_positions
+          WHERE game_session_id = ? AND player_id = ?
+          FOR UPDATE`,
+        [sessionId, playerId]
+      );
+
+      let position = positions[0];
+      if (!position) {
+        throw new Error('Game market position was not created');
+      }
+
+      // Load persistent player DRN exactly once into this game session.
+      if (Number(position.inventory_loaded) !== 1) {
+        await conn.execute(
+          `INSERT IGNORE INTO player_drn_inventory
+             (player_id, wallet_type, currency)
+           VALUES (?, ?, 'KES')`,
+          [playerId, walletType]
+        );
+
+        const [inventoryRows] = await conn.execute(
+          `SELECT id, drn_balance, cost_basis_remaining,
+                  active_game_session_id
+             FROM player_drn_inventory
+            WHERE player_id = ? AND wallet_type = ? AND currency = 'KES'
+            FOR UPDATE`,
+          [playerId, walletType]
+        );
+
+        if (!inventoryRows.length) {
+          throw new Error('Persistent DRN inventory could not be loaded');
+        }
+
+        const inventory = inventoryRows[0];
+        if (inventory.active_game_session_id &&
+            inventory.active_game_session_id !== sessionId) {
+          throw new Error('DRN inventory is already reserved by another game');
+        }
+
+        const [claimed] = await conn.execute(
+          `UPDATE player_drn_inventory
+              SET active_game_session_id = ?
+            WHERE id = ?
+              AND (active_game_session_id IS NULL
+                   OR active_game_session_id = ?)`,
+          [sessionId, inventory.id, sessionId]
+        );
+
+        if (claimed.affectedRows !== 1) {
+          throw new Error('Could not reserve persistent DRN inventory');
+        }
+
+        const [loaded] = await conn.execute(
+          `UPDATE game_market_positions
+              SET drn_balance = drn_balance + ?,
+                  drn_cost_basis_remaining =
+                    drn_cost_basis_remaining + ?,
+                  drn_opening_balance = ?,
+                  drn_opening_cost_basis = ?,
+                  inventory_loaded = 1
+            WHERE id = ? AND inventory_loaded = 0`,
+          [
+            inventory.drn_balance,
+            inventory.cost_basis_remaining,
+            inventory.drn_balance,
+            inventory.cost_basis_remaining,
+            position.id
+          ]
+        );
+
+        if (loaded.affectedRows !== 1) {
+          throw new Error('Could not load DRN into game position');
+        }
+
+        const [debitInventory] = await conn.execute(
+          `UPDATE player_drn_inventory
+              SET drn_balance = 0,
+                  cost_basis_remaining = 0
+            WHERE id = ? AND active_game_session_id = ?`,
+          [inventory.id, sessionId]
+        );
+
+        if (debitInventory.affectedRows !== 1) {
+          throw new Error('Could not transfer DRN inventory to game session');
+        }
+
+        const [refreshed] = await conn.execute(
+          `SELECT *
+             FROM game_market_positions
+            WHERE id = ?
+            FOR UPDATE`,
+          [position.id]
+        );
+        position = refreshed[0];
+      }
+
+      const [treasuries] = await conn.execute(
+        `SELECT balance, reserved_balance
+           FROM house_treasury_wallets
+          WHERE currency = 'KES' AND wallet_type = ?
+          FOR UPDATE`,
+        [walletType]
+      );
+
+      const [pools] = await conn.execute(
+        `SELECT kes_reserve, drn_reserve
+           FROM network_liquidity_pools
+          WHERE wallet_type = ? AND quote_currency = 'KES'
+          FOR UPDATE`,
+        [walletType]
+      );
+
+      if (treasuries.length && pools.length) {
+        const treasury = treasuries[0];
+        const poolRow = pools[0];
+
+        const kesBefore = units(poolRow.kes_reserve, 2);
+        const drnBefore = units(poolRow.drn_reserve, 8);
+        const treasuryBefore = units(treasury.balance, 2);
+        const reservedTreasury = units(treasury.reserved_balance, 2);
+        const treasuryAvailable = treasuryBefore > reservedTreasury
+          ? treasuryBefore - reservedTreasury : 0n;
+
+        priceBefore = price(kesBefore, drnBefore);
+
+        // Use the original committed game investment as the total
+        // market budget ceiling. Never debit the player's wallet again.
+        const investmentBudget = units(economy.base_balance, 2);
+        const alreadySpent = units(position.kes_spent, 2);
+        const remainingInvestment = investmentBudget > alreadySpent
+          ? investmentBudget - alreadySpent : 0n;
+        const positionInventory = units(position.drn_balance, 8);
+
+        const feeDenominator = 10000n;
+        const feeMultiplier = 9970n;
+
+        if ((mergeValue > 0 || positionInventory === 0n) &&
+            kesBefore > 0n && drnBefore > 0n) {
+          // Bootstrap the first move with 1% of committed investment,
+          // with a KES 1 minimum. Later merges scale buys by merge value.
+          // Dynamic buy percentage: merge count and average tile value.
+          const averageMergeValue = mergeCount > 0
+            ? mergeValue / mergeCount
+            : 0;
+
+          const buyPercent = mergeCount > 0
+            ? Math.min(20, 1 + 2 * mergeCount +
+                Math.max(0, Math.log2(Math.max(2, averageMergeValue) / 2)))
+            : Math.min(5, 1 + Math.max(0, moveSequence - 1) * 0.5);
+
+          const buyBps = BigInt(Math.round(buyPercent * 100));
+          let requestedKes = remainingInvestment * buyBps / 10000n;
+
+          if (remainingInvestment > 0n && requestedKes < 1n) {
+            requestedKes = 1n;
+          }
+
+          // Treasury-first buy authorization:
+          // never use reserved payout collateral or exceed this game's budget.
+          const buyKes = minBig(
+            requestedKes, remainingInvestment, treasuryAvailable
+          );
+
+          if (
+            buyKes > 0n &&
+            treasuryBefore - buyKes >= reservedTreasury
+          ) {
+            const netKes = buyKes * feeMultiplier / feeDenominator;
+            const boughtDrn = drnBefore * netKes / (kesBefore + netKes);
+
+            if (boughtDrn > 0n && boughtDrn < drnBefore) {
+              const kesAfter = kesBefore + buyKes;
+              const drnAfter = drnBefore - boughtDrn;
+              const treasuryAfter = treasuryBefore - buyKes;
+
+              const [debit] = await conn.execute(
+                `UPDATE house_treasury_wallets
+                    SET balance = ?
+                  WHERE currency = 'KES'
+                    AND wallet_type = ?
+                    AND balance - reserved_balance >= ?`,
+                [fmt(treasuryAfter, 2), walletType, fmt(buyKes, 2)]
+              );
+
+              if (debit.affectedRows !== 1) {
+                throw new Error('Unreserved treasury liquidity changed during market funding');
+              }
+
+              await conn.execute(
+                `UPDATE network_liquidity_pools
+                    SET kes_reserve = ?, drn_reserve = ?
+                  WHERE wallet_type = ? AND quote_currency = 'KES'`,
+                [fmt(kesAfter, 2), fmt(drnAfter, 8), walletType]
+              );
+
+              await conn.execute(
+                `INSERT INTO game_market_treasury_ledger
+                   (game_session_id, event_id, wallet_type, entry_type,
+                    amount, balance_before, balance_after)
+                 VALUES (?, ?, ?, 'market_funding', ?, ?, ?)`,
+                [sessionId, eventId, walletType, fmt(buyKes, 2),
+                 fmt(treasuryBefore, 2), fmt(treasuryAfter, 2)]
+              );
+
+              await conn.execute(
+                `UPDATE game_market_positions
+                    SET kes_budget = GREATEST(kes_budget, ?),
+                        kes_spent = kes_spent + ?,
+                        drn_balance = drn_balance + ?,
+                        drn_bought = drn_bought + ?,
+                        drn_cost_basis_remaining =
+                          drn_cost_basis_remaining + ?
+                  WHERE game_session_id = ?`,
+                [fmt(investmentBudget, 2), fmt(buyKes, 2),
+                 fmt(boughtDrn, 8), fmt(boughtDrn, 8),
+                 fmt(buyKes, 2), sessionId]
+              );
+
+              tradeSide = 'buy';
+              kesAmount = buyKes;
+              drnAmount = boughtDrn;
+
+              await recordNativeTokenMarketPrice(conn, walletType, 'game_move_buy', eventId);
+              priceAfter = price(kesAfter, drnAfter);
+            }
+          }
+        } else if (drnBefore > 0n && kesBefore > 0n) {
+          // A non-merge move trims 1% of this session's own DRN inventory.
+          const inventory = positionInventory;
+
+          // Count consecutive non-merge moves, including this move.
+          const [recentMoves] = await conn.execute(
+            `SELECT merge_count
+               FROM game_market_events
+              WHERE game_session_id = ?
+                AND move_sequence < ?
+              ORDER BY move_sequence DESC
+              LIMIT 10`,
+            [sessionId, moveSequence]
+          );
+
+          let nonMergeStreak = 1;
+          for (const previousMove of recentMoves) {
+            if (Number(previousMove.merge_count) === 0) {
+              nonMergeStreak++;
+            } else {
+              break;
+            }
+          }
+
+          // Dynamic sell pressure: 1% initially, +1.5 points per
+          // consecutive non-merge, capped at 15%.
+          const sellPercent = Math.min(15, 1 + (nonMergeStreak - 1) * 1.5);
+          const sellBps = BigInt(Math.round(sellPercent * 100));
+          const percentageSell = inventory * sellBps / 10000n;
+
+          // Smallest gross DRN sale that can return at least KES 0.01.
+          let minimumSellForCent = 0n;
+          if (kesBefore > 1n) {
+            const minimumNetDrn =
+              (drnBefore + kesBefore - 2n) / (kesBefore - 1n);
+            minimumSellForCent =
+              (minimumNetDrn * feeDenominator + feeMultiplier - 1n) /
+              feeMultiplier;
+          }
+
+          let sellDrn = percentageSell > minimumSellForCent
+            ? percentageSell
+            : minimumSellForCent;
+
+          if (sellDrn > inventory) sellDrn = inventory;
+
+          if (sellDrn > 0n && sellDrn < drnBefore) {
+            const netDrn = sellDrn * feeMultiplier / feeDenominator;
+            const receivedKes = kesBefore * netDrn / (drnBefore + netDrn);
+
+            if (receivedKes > 0n && receivedKes < kesBefore) {
+              const kesAfter = kesBefore - receivedKes;
+              const drnAfter = drnBefore + sellDrn;
+              const treasuryAfter = treasuryBefore + receivedKes;
+
+              await conn.execute(
+                `UPDATE network_liquidity_pools
+                    SET kes_reserve = ?, drn_reserve = ?
+                  WHERE wallet_type = ? AND quote_currency = 'KES'`,
+                [fmt(kesAfter, 2), fmt(drnAfter, 8), walletType]
+              );
+
+              await conn.execute(
+                `UPDATE house_treasury_wallets
+                    SET balance = ?
+                  WHERE currency = 'KES' AND wallet_type = ?`,
+                [fmt(treasuryAfter, 2), walletType]
+              );
+
+              await conn.execute(
+                `INSERT INTO game_market_treasury_ledger
+                   (game_session_id, event_id, wallet_type, entry_type,
+                    amount, balance_before, balance_after)
+                 VALUES (?, ?, ?, 'market_return', ?, ?, ?)`,
+                [sessionId, eventId, walletType, fmt(receivedKes, 2),
+                 fmt(treasuryBefore, 2), fmt(treasuryAfter, 2)]
+              );
+
+              await conn.execute(
+                `UPDATE game_market_positions
+                    SET drn_balance = drn_balance - ?,
+                        drn_sold = drn_sold + ?,
+                        kes_returned = kes_returned + ?,
+                        drn_cost_basis_remaining =
+                          GREATEST(0, drn_cost_basis_remaining - ?),
+                        realized_pnl = realized_pnl + ?
+                  WHERE game_session_id = ?
+                    AND drn_balance >= ?`,
+                [
+                  fmt(sellDrn, 8),
+                  fmt(sellDrn, 8),
+                  fmt(receivedKes, 2),
+                  fmt(
+                    units(position.drn_cost_basis_remaining, 2) * sellDrn /
+                    (positionInventory || 1n),
+                    2
+                  ),
+                  fmt(
+                    receivedKes -
+                    (
+                      units(position.drn_cost_basis_remaining, 2) * sellDrn /
+                      (positionInventory || 1n)
+                    ),
+                    2
+                  ),
+                  sessionId,
+                  fmt(sellDrn, 8)
+                ]
+              );
+
+              tradeSide = 'sell';
+              kesAmount = receivedKes;
+              drnAmount = sellDrn;
+
+              await recordNativeTokenMarketPrice(conn, walletType, 'game_move_sell', eventId);
+              priceAfter = price(kesAfter, drnAfter);
+            }
+          }
+        }
+      }
+    }
+
+    await conn.execute(
+      `INSERT INTO game_market_events
+         (game_session_id, event_id, move_sequence, merge_count,
+          merge_value, efficiency_score, trade_side, kes_amount,
+          drn_amount, price_before, price_after)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        sessionId, eventId, moveSequence, mergeCount, mergeValue,
+        mergeCount > 0 ? (mergeValue / mergeCount).toFixed(6) : '0.000000',
+        tradeSide, fmt(kesAmount, 2), fmt(drnAmount, 8),
+        priceBefore, priceAfter
+      ]
+    );
+
     await conn.commit();
+    transactionStarted = false;
 
     return res.status(201).json({
       success: true,
       duplicate: false,
       moveSequence,
-      periodIndex
+      periodIndex,
+      market: {
+        trade_side: tradeSide,
+        merge_value: mergeValue,
+        kes_amount: fmt(kesAmount, 2),
+        drn_amount: fmt(drnAmount, 8),
+        price_before: priceBefore,
+        price_after: priceAfter
+      }
     });
-
   } catch (err) {
-    if (conn) await conn.rollback();
+    if (conn && transactionStarted) {
+      await conn.rollback();
+      transactionStarted = false;
+    }
+
     if (err.code === 'ER_DUP_ENTRY') {
       return res.status(409).json({
         success: false,
         message: 'Duplicate move event'
       });
     }
+
     console.error('Move event recording error:', err);
     return res.status(500).json({
       success: false,

@@ -1,11 +1,83 @@
+const { createCommitment, lockCommitment, revealServerSeed } = require('../services/provably-fair');
 const http = require('http');
 const crypto = require('crypto');
 const express = require('express');
 const rateLimit = require('express-rate-limit');
 const pool = require('../db');
+const { recordNativeTokenMarketPrice } = require('../services/native-token-market');
 const { processCollatzPeriods } = require('../services/collatz-engine');
+const { lockDrnCollateralForGame } = require('../services/drn-house-reserve');
+const { releaseDrnCollateralForGame } = require('../services/drn-house-reserve');
 
 const router = express.Router();
+
+// Exact integer-cent treasury reservation calculations.
+const TREASURY_MAX_CENTS = 999999999999999999n;
+const TREASURY_PERIOD_SECONDS = 5;
+
+function treasuryCents(value) {
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(String(value ?? '').trim());
+  if (!match) throw new Error('Invalid treasury decimal amount');
+
+  const fraction = match[2] || '';
+  let cents = BigInt(match[1]) * 100n +
+    BigInt((fraction.slice(0, 2).padEnd(2, '0')) || '0');
+
+  // Round upward: a reservation must never understate maximum exposure.
+  if (/[1-9]/.test(fraction.slice(2))) cents += 1n;
+
+  if (cents > TREASURY_MAX_CENTS) {
+    throw new Error('Treasury amount exceeds DECIMAL(18,2)');
+  }
+  return cents;
+}
+
+function treasuryDecimal(cents) {
+  const negative = cents < 0n;
+  const value = negative ? -cents : cents;
+  if (value > TREASURY_MAX_CENTS) {
+    throw new Error('Treasury amount exceeds DECIMAL(18,2)');
+  }
+  return `${negative ? '-' : ''}${value / 100n}.${String(value % 100n).padStart(2, '0')}`;
+}
+
+function treasuryMaximumPayout(balance, riskPercent, periods) {
+  if (!Number.isInteger(riskPercent) || riskPercent < 1 ||
+      riskPercent > 100 || !Number.isSafeInteger(periods) || periods < 0) {
+    throw new Error('Invalid treasury risk or period count');
+  }
+
+  let cents = treasuryCents(balance);
+  const multiplier = BigInt(100 + riskPercent);
+
+  for (let i = 0; i < periods; i++) {
+    cents = (cents * multiplier + 99n) / 100n;
+    if (cents > TREASURY_MAX_CENTS) return null;
+  }
+
+  return treasuryDecimal(cents);
+}
+
+function treasuryPayoutCapCents(initialBalance) {
+  const raw = process.env.DRN_MAX_GAME_PAYOUT_MULTIPLIER_BPS ?? '20000';
+
+  if (!/^\d+$/.test(String(raw))) {
+    throw new Error('Invalid DRN_MAX_GAME_PAYOUT_MULTIPLIER_BPS');
+  }
+
+  const multiplierBps = BigInt(raw);
+
+  if (multiplierBps < 10000n || multiplierBps > 100000n) {
+    throw new Error('Game payout multiplier must be between 1x and 10x');
+  }
+
+  const baseCents = treasuryCents(initialBalance);
+  const capCents = (baseCents * multiplierBps + 9999n) / 10000n;
+
+  if (capCents > TREASURY_MAX_CENTS) return null;
+  return capCents;
+}
+
 
 // =====================================================
 // START ECONOMY THROUGH CURL PROXY
@@ -551,7 +623,8 @@ router.post('/redeem', redeemLimiter, async (req, res) => {
 // =====================================================
 
 router.post('/milestones', async (req, res) => {
-  const value = Number(req.body.value);
+  const value = Number(req.body?.value);
+  const gameSessionId = String(req.body?.gameSessionId || '').trim();
 
   const milestoneBonuses = {
     16: 1,
@@ -564,46 +637,64 @@ router.post('/milestones', async (req, res) => {
     2048: 15
   };
 
-  const baseBonus = milestoneBonuses[value];
+  const bonus = milestoneBonuses[value];
 
-  if (!baseBonus) {
-    return res.json({
-      success: true,
-      firstTime: false,
-      bonus: 0
+  if (!bonus) {
+    return res.json({ success: true, firstTime: false, bonus: 0 });
+  }
+
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(gameSessionId)) {
+    return res.status(400).json({
+      success: false,
+      message: 'A valid game session ID is required'
+    });
+  }
+
+  const playerId = req.playerId;
+
+  if (!playerId) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication required'
     });
   }
 
   const conn = await pool.getConnection();
 
   try {
-    const playerId = req.playerId;
+    await conn.beginTransaction();
 
-    if (!playerId) {
-      return res.status(401).json({
+    // Verify ownership and serialize claims within this game session.
+    const [sessions] = await conn.execute(
+      `SELECT id
+       FROM game_sessions
+       WHERE id = ? AND player_id = ?
+       FOR UPDATE`,
+      [gameSessionId, playerId]
+    );
+
+    if (!sessions.length) {
+      await conn.rollback();
+      return res.status(404).json({
         success: false,
-        message: 'Authentication required'
+        message: 'Game session not found for this player'
       });
     }
 
-    await conn.beginTransaction();
-
     const [existing] = await conn.execute(
-      `SELECT player_id
+      `SELECT id
        FROM milestones
-       WHERE player_id = ?
-         AND value = ?
+       WHERE game_session_id = ? AND value = ?
+       LIMIT 1
        FOR UPDATE`,
-      [playerId, value]
+      [gameSessionId, value]
     );
 
     if (existing.length) {
       await conn.rollback();
 
       const [credits] = await pool.execute(
-        `SELECT credits
-         FROM players
-         WHERE id = ?`,
+        'SELECT credits FROM players WHERE id = ?',
         [playerId]
       );
 
@@ -611,20 +702,16 @@ router.post('/milestones', async (req, res) => {
         success: true,
         firstTime: false,
         bonus: 0,
-        credits: credits.length
-          ? Number(credits[0].credits)
-          : 0
+        credits: credits.length ? Number(credits[0].credits) : 0
       });
     }
 
     await conn.execute(
       `INSERT INTO milestones
-       (player_id, value)
-       VALUES (?, ?)`,
-      [playerId, value]
+       (player_id, game_session_id, value)
+       VALUES (?, ?, ?)`,
+      [playerId, gameSessionId, value]
     );
-
-    const bonus = baseBonus;
 
     await conn.execute(
       `UPDATE players
@@ -636,34 +723,31 @@ router.post('/milestones', async (req, res) => {
     await conn.execute(
       `INSERT INTO credit_ledger
        (player_id, change_amount, reason, meta)
-       VALUES (?, ?, ?, ?)`,
+       VALUES (?, ?, 'milestone', ?)`,
       [
         playerId,
         bonus,
-        'milestone',
-        JSON.stringify({ value })
+        JSON.stringify({ value, gameSessionId })
       ]
     );
 
-    await conn.commit();
-
-    const [credits] = await pool.execute(
-      `SELECT credits
-       FROM players
-       WHERE id = ?`,
+    const [credits] = await conn.execute(
+      'SELECT credits FROM players WHERE id = ?',
       [playerId]
     );
+
+    await conn.commit();
 
     return res.json({
       success: true,
       firstTime: true,
       bonus,
-      credits: Number(credits[0].credits)
+      credits: credits.length ? Number(credits[0].credits) : 0,
+      gameSessionId
     });
 
   } catch (err) {
     await conn.rollback();
-
     console.error('Milestone error:', err);
 
     return res.status(500).json({
@@ -677,7 +761,6 @@ router.post('/milestones', async (req, res) => {
 });
 
 
-// =====================================================
 // GET /api/credits/game/current
 // Recover latest unfinished game without charging
 // =====================================================
@@ -696,17 +779,26 @@ router.get('/game/current', async (req, res) => {
     const [sessions] = await pool.execute(
       `SELECT
          g.id AS gameSessionId,
+         g.trading_position AS tradingPosition,
          e.id AS economySessionId,
          g.board_state AS boardState,
          g.current_score AS currentScore,
          g.game_won AS gameWon,
-         g.game_over AS gameOver
+         g.game_over AS gameOver,
+         e.collatz_max_rate AS riskPercent
        FROM game_sessions g
        INNER JOIN economy_sessions e
          ON e.game_session_id = g.id
         AND e.player_id = g.player_id
        WHERE g.player_id = ?
          AND g.completed_at IS NULL
+         AND g.trading_position IS NOT NULL
+         AND EXISTS (
+           SELECT 1
+           FROM house_treasury_reservations r
+           WHERE r.game_session_id = g.id
+             AND r.status = 'reserved'
+         )
          AND (e.status = 'active' OR g.game_over = 1)
        ORDER BY g.started_at DESC, g.id DESC, e.id DESC
        LIMIT 1`,
@@ -737,6 +829,8 @@ router.get('/game/current', async (req, res) => {
       session: {
         sessionId: sessions[0].gameSessionId,
         gameSessionId: sessions[0].gameSessionId,
+        tradingPosition: sessions[0].tradingPosition,
+        riskPercent: Number(sessions[0].riskPercent || 12),
         economySessionId: sessions[0].economySessionId,
         board: savedBoard,
         score: Number(sessions[0].currentScore || 0),
@@ -876,6 +970,81 @@ router.put('/game/state', async (req, res) => {
 // =====================================================
 
 
+
+router.get('/game/:sessionId/outcomes', async (req, res) => {
+  try {
+    const sessionId = String(req.params.sessionId || '').trim()
+    const playerId = req.playerId
+
+    if (!sessionId || !playerId) {
+      return res.status(400).json({
+        success: false,
+        message: 'A valid game session is required.'
+      })
+    }
+
+    const [sessions] = await pool.execute(
+      `SELECT trading_position
+       FROM game_sessions
+       WHERE id = ? AND player_id = ?
+       LIMIT 1`,
+      [sessionId, playerId]
+    )
+
+    if (!sessions.length) {
+      return res.status(404).json({
+        success: false,
+        message: 'Game session not found.'
+      })
+    }
+
+    const [rows] = await pool.execute(
+      `SELECT
+         period_index AS periodIndex,
+         outcome,
+         player_position AS playerPosition,
+         rate_percent AS ratePercent,
+         smoothing_factor AS smoothingFactor,
+         balance_before AS balanceBefore,
+         balance_after AS balanceAfter,
+         (balance_after - balance_before) AS tickProfitLoss,
+         SUM(balance_after - balance_before) OVER (
+           ORDER BY period_index
+           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+         ) AS cumulativeProfitLoss
+       FROM provably_fair_periods
+       WHERE game_session_id = ?
+       ORDER BY period_index DESC
+       LIMIT 30`,
+      [sessionId]
+    )
+
+    return res.json({
+      success: true,
+      tradingPosition: String(sessions[0].trading_position || 'odd').toLowerCase(),
+      outcomes: rows.map(row => ({
+        periodIndex: Number(row.periodIndex),
+        outcome: String(row.outcome || '').toLowerCase(),
+        playerPosition: String(
+          row.playerPosition || sessions[0].trading_position || 'odd'
+        ).toLowerCase(),
+        ratePercent: Number(row.ratePercent || 0),
+        smoothingFactor: Number(row.smoothingFactor || 0),
+        balanceBefore: Number(row.balanceBefore || 0),
+        balanceAfter: Number(row.balanceAfter || 0),
+        tickProfitLoss: Number(row.tickProfitLoss || 0),
+        cumulativeProfitLoss: Number(row.cumulativeProfitLoss || 0)
+      }))
+    })
+  } catch (error) {
+    console.error('Game outcomes fetch failed:', error)
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to load game outcomes.'
+    })
+  }
+})
+
 router.post('/game/start', async (req, res) => {
   const conn = await pool.getConnection();
 
@@ -916,6 +1085,7 @@ router.post('/game/start', async (req, res) => {
     const [existingSessions] = await conn.execute(
       `SELECT
          g.id AS game_session_id,
+         g.trading_position,
          e.id AS economy_session_id,
          e.status,
          e.gas_balance,
@@ -924,13 +1094,21 @@ router.post('/game/start', async (req, res) => {
          e.expires_at,
          e.interest_rate,
          e.compound_seconds,
-         e.plot_interval_seconds
+         e.plot_interval_seconds,
+         e.collatz_max_rate AS risk_percent
        FROM game_sessions g
        INNER JOIN economy_sessions e
          ON e.game_session_id = g.id
         AND e.player_id = g.player_id
        WHERE g.player_id = ?
          AND g.completed_at IS NULL
+         AND g.trading_position IS NOT NULL
+         AND EXISTS (
+           SELECT 1
+           FROM house_treasury_reservations r
+           WHERE r.game_session_id = g.id
+             AND r.status = 'reserved'
+         )
          AND (e.status = 'active' OR g.game_over = 1)
        ORDER BY g.started_at DESC, g.id DESC, e.id DESC
        LIMIT 1
@@ -952,6 +1130,8 @@ router.post('/game/start', async (req, res) => {
         message: 'Existing game session restored',
         sessionId: existing.game_session_id,
         gameSessionId: existing.game_session_id,
+        tradingPosition: existing.trading_position,
+        riskPercent: Number(existing.risk_percent || 12),
         economySessionId: Number(existing.economy_session_id),
         gasPurchased: 0,
         gasCarriedForward: 0,
@@ -969,14 +1149,47 @@ router.post('/game/start', async (req, res) => {
             interestRate: Number(existing.interest_rate),
             compoundSeconds: Number(existing.compound_seconds),
             plotIntervalSeconds: Number(existing.plot_interval_seconds),
-            durationSeconds: Number(existing.duration_seconds || 0)
+            durationSeconds: Number(existing.duration_seconds || 0),
+            riskPercent: Number(existing.risk_percent || 12)
           }
         }
       });
     }
 
-    // 3. Validate the requested wallet allocation.
+    // 3. Validate the immutable ODD/EVEN trading position.
+    const tradingPosition = String(req.body?.tradingPosition || '').toLowerCase();
+
+    if (!['odd', 'even'].includes(tradingPosition)) {
+      await conn.rollback();
+      return res.status(400).json({
+        success: false,
+        message: 'Choose either ODD or EVEN before starting.'
+      });
+    }
+
+    const riskPercent = Number(req.body?.riskPercent ?? 12);
+
+    if (!Number.isInteger(riskPercent) || riskPercent < 1 || riskPercent > 100) {
+      await conn.rollback();
+      return res.status(400).json({
+        success: false,
+        message: 'Risk must be a whole number between 1 and 100.'
+      });
+    }
+
+    // 4. Validate the requested wallet allocation.
     const initialAmount = String(req.body?.initialAmount ?? '').trim();
+    const walletId = String(
+      req.body?.wallet_id ?? req.body?.walletId ?? ''
+    ).trim();
+
+    if (!walletId) {
+      await conn.rollback();
+      return res.status(400).json({
+        success: false,
+        message: 'Select a wallet before starting the economy session.'
+      });
+    }
 
     if (
       !/^(?:0|[1-9]\d{0,15})(?:\.\d{1,2})?$/.test(initialAmount) ||
@@ -990,42 +1203,19 @@ router.post('/game/start', async (req, res) => {
       });
     }
 
-    // 4. Load authoritative economy configuration.
-    const [configs] = await conn.execute(
-      `SELECT
-         initial_balance,
-         interest_rate,
-         compound_seconds,
-         plot_interval_seconds
-       FROM economy_config
-       WHERE id = 1
-       LIMIT 1`
-    );
-
-    if (!configs.length) {
-      throw new Error('Economy configuration not found');
-    }
-
-    const config = configs[0];
-
-    // The wallet allocation, not the default config amount,
-    // becomes the economy session's starting balance.
+    // 4. The selected wallet allocation is the session's
+    // authoritative starting balance. No global economy config.
     const baseBalance = Number(initialAmount);
-    const interestRate = Number(config.interest_rate);
-    const compoundSeconds = Number(config.compound_seconds);
-    const plotIntervalSeconds = Number(config.plot_interval_seconds);
 
-    if (
-      !Number.isFinite(baseBalance) ||
-      baseBalance < 0 ||
-      !Number.isFinite(interestRate) ||
-      interestRate < 0 ||
-      !Number.isInteger(compoundSeconds) ||
-      compoundSeconds <= 0 ||
-      !Number.isInteger(plotIntervalSeconds) ||
-      plotIntervalSeconds <= 0
-    ) {
-      throw new Error('Invalid economy configuration');
+    // These legacy session fields remain populated for schema/API
+    // compatibility. Game-linked Collatz uses its own 5-second
+    // gameplay-driven periods and collatz_max_rate below.
+    const interestRate = 1;
+    const compoundSeconds = 5;
+    const plotIntervalSeconds = 5;
+
+    if (!Number.isFinite(baseBalance) || baseBalance <= 0) {
+      throw new Error('Invalid wallet allocation amount');
     }
 
     // 4. Purchase starting gas only when at least 10 credits exist.
@@ -1064,14 +1254,18 @@ router.post('/game/start', async (req, res) => {
          id,
          status,
          gas_balance,
-         GREATEST(
-           0,
-           TIMESTAMPDIFF(
-             SECOND,
-             COALESCE(last_gas_update, started_at),
-             LEAST(NOW(6), expires_at)
-           )
-         ) AS elapsed_seconds
+         CASE
+           WHEN status = 'active' THEN
+             GREATEST(
+               0,
+               TIMESTAMPDIFF(
+                 SECOND,
+                 COALESCE(last_gas_update, started_at),
+                 LEAST(NOW(6), expires_at)
+               )
+             )
+           ELSE 0
+         END AS elapsed_seconds
        FROM economy_sessions
        WHERE player_id = ?
          AND status IN ('active', 'settled')
@@ -1117,27 +1311,23 @@ router.post('/game/start', async (req, res) => {
     // New session receives purchased gas plus carried-forward gas.
     const gasAmount = purchasedGasAmount + carriedGas;
 
-    // 6. Allocate real wallet funds to this new game.
-    // The player row is already locked and existing sessions were
-    // checked above, so restoration cannot cause a second debit.
-
-    await conn.execute(
-      `INSERT IGNORE INTO player_wallets
-       (id, player_id, balance, currency)
-       VALUES (?, ?, 0.00, 'KES')`,
-      [crypto.randomUUID(), playerId]
-    );
-
+    // 6. Allocate funds from the exact wallet selected by the player.
     const [wallets] = await conn.execute(
-      `SELECT id, balance, currency
+      `SELECT id, balance, currency, wallet_type, status
        FROM player_wallets
-       WHERE player_id = ?
+       WHERE id = ?
+         AND player_id = ?
+         AND status = 'active'
        FOR UPDATE`,
-      [playerId]
+      [walletId, playerId]
     );
 
     if (!wallets.length) {
-      throw new Error('Player wallet could not be created');
+      await conn.rollback();
+      return res.status(400).json({
+        success: false,
+        message: 'Selected wallet was not found or is inactive.'
+      });
     }
 
     const wallet = wallets[0];
@@ -1223,17 +1413,153 @@ router.post('/game/start', async (req, res) => {
       ]
     );
 
-    // 7. Create unique game session.
+    // HOUSE TREASURY: credit the matching demo/real wallet.
     await conn.execute(
-      `INSERT INTO game_sessions (id, player_id)
-       VALUES (?, ?)`,
-      [gameSessionId, playerId]
+      `INSERT IGNORE INTO house_treasury_wallets
+       (currency, wallet_type, balance)
+       VALUES (?, ?, 0.00)`,
+      [wallet.currency, wallet.wallet_type]
     );
+
+    const [houseRows] = await conn.execute(
+      `SELECT balance, reserved_balance FROM house_treasury_wallets
+       WHERE currency = ? AND wallet_type = ? FOR UPDATE`,
+      [wallet.currency, wallet.wallet_type]
+    );
+
+    if (!houseRows.length) {
+      throw new Error('Matching house treasury wallet could not be initialized.');
+    }
+
+    const houseBefore = String(houseRows[0].balance);
+
+    const [houseCredit] = await conn.execute(
+      `UPDATE house_treasury_wallets
+       SET balance = balance + CAST(? AS DECIMAL(18,2))
+       WHERE currency = ? AND wallet_type = ?`,
+      [initialAmount, wallet.currency, wallet.wallet_type]
+    );
+
+    if (houseCredit.affectedRows !== 1) {
+      throw new Error('House treasury stake credit failed.');
+    }
+
+    const [houseAfterRows] = await conn.execute(
+      `SELECT balance, reserved_balance FROM house_treasury_wallets
+       WHERE currency = ? AND wallet_type = ? FOR UPDATE`,
+      [wallet.currency, wallet.wallet_type]
+    );
+
+    if (!houseAfterRows.length) {
+      throw new Error('House treasury balance could not be verified.');
+    }
+
+    const payoutCapCents = treasuryPayoutCapCents(baseBalance);
+
+    if (payoutCapCents === null) {
+      throw new Error('Game payout cap exceeds treasury capacity.');
+    }
+
+    // Secure the entire permitted payout before allowing the game to start.
+    const initialReservedAmount = treasuryDecimal(payoutCapCents);
+    const payoutCap = initialReservedAmount;
+
+    const availableAfterStake =
+      treasuryCents(houseAfterRows[0].balance) -
+      treasuryCents(houseAfterRows[0].reserved_balance);
+
+    if (availableAfterStake < treasuryCents(initialReservedAmount)) {
+      throw new Error('Insufficient unreserved treasury liquidity for this game.');
+    }
+
+    await conn.execute(
+      `INSERT INTO house_treasury_transactions (
+         id, currency, wallet_type, entry_type, amount,
+         balance_before, balance_after, reference_id, description
+       ) VALUES (?, ?, ?, 'stake_in', ?, ?, ?, ?, ?)`,
+      [
+        crypto.randomUUID(),
+        wallet.currency,
+        wallet.wallet_type,
+        initialAmount,
+        houseBefore,
+        String(houseAfterRows[0].balance),
+        gameSessionId,
+        'Player game stake received by house treasury'
+      ]
+    );
+
+    // 7. Lock the previously committed fairness seed to this game.
+    const commitmentId = req.body.commitmentId;
+    const clientSeed = req.body.clientSeed;
+
+    if (!commitmentId || !clientSeed) {
+      throw new Error('A fairness commitment and client seed are required');
+    }
+
+    await lockCommitment(conn, {
+      commitmentId,
+      playerId,
+      gameSessionId,
+      clientSeed,
+      tradingPosition
+    });
+
+    // 8. Create unique game session.
+    await conn.execute(
+      `INSERT INTO game_sessions (
+         id, player_id, trading_position
+       )
+       VALUES (?, ?, ?)`,
+      [gameSessionId, playerId, tradingPosition]
+    );
+
+    const [reserveResult] = await conn.execute(
+      `UPDATE house_treasury_wallets
+       SET reserved_balance = reserved_balance + CAST(? AS DECIMAL(18,2))
+       WHERE currency = ?
+         AND wallet_type = ?
+         AND balance - reserved_balance >= CAST(? AS DECIMAL(18,2))`,
+      [
+        initialReservedAmount,
+        wallet.currency,
+        wallet.wallet_type,
+        initialReservedAmount
+      ]
+    );
+
+    if (reserveResult.affectedRows !== 1) {
+      throw new Error('Could not secure the maximum game payout reservation.');
+    }
+
+    await conn.execute(
+      `INSERT INTO house_treasury_reservations (
+         id, game_session_id, currency, wallet_type,
+         reserved_amount, payout_cap, actual_payout, status
+       ) VALUES (?, ?, ?, ?, ?, ?, 0.00, 'reserved')`,
+      [
+        crypto.randomUUID(),
+        gameSessionId,
+        wallet.currency,
+        wallet.wallet_type,
+        initialReservedAmount,
+        payoutCap
+      ]
+    );
+
+    // DRN collateral is reserved in the same transaction as the KES liability.
+    // This remains a no-op while DRN backing is disabled.
+    await lockDrnCollateralForGame(conn, {
+      gameSessionId,
+      kesLiability: initialReservedAmount
+    });
+
 
     // 7. Create its independent economy session.
     const [economyResult] = await conn.execute(
       `INSERT INTO economy_sessions (
          player_id,
+         wallet_id,
          game_session_id,
          started_at,
          expires_at,
@@ -1256,6 +1582,7 @@ router.post('/game/start', async (req, res) => {
        VALUES (
          ?,
          ?,
+         ?,
          NOW(6),
          TIMESTAMPADD(SECOND, ?, NOW(6)),
          ?,
@@ -1270,12 +1597,13 @@ router.post('/game/start', async (req, res) => {
          'active',
          'collatz',
          0.50000000,
-         12.00000000,
+         ?,
          0.30000000,
          6.25000000
        )`,
       [
         playerId,
+        wallet.id,
         gameSessionId,
         gasAmount,
         baseBalance,
@@ -1284,7 +1612,8 @@ router.post('/game/start', async (req, res) => {
         plotIntervalSeconds,
         gasAmount,
         purchasedGasAmount,
-        gasAmount
+        gasAmount,
+        riskPercent
       ]
     );
 
@@ -1318,6 +1647,7 @@ router.post('/game/start', async (req, res) => {
       sessionId: gameSessionId,
       gameSessionId,
       economySessionId,
+      riskPercent,
       gasPurchased: purchasedGasAmount,
       gasCarriedForward: carriedGas,
       gasBalance: gasAmount,
@@ -1339,7 +1669,8 @@ router.post('/game/start', async (req, res) => {
           interestRate,
           compoundSeconds,
           plotIntervalSeconds,
-          durationSeconds: gasAmount
+          durationSeconds: gasAmount,
+          riskPercent
         }
       }
     });
@@ -1560,21 +1891,95 @@ router.post('/game/score-gas', async (req, res) => {
       [economy.id, playerId, sessionId]
     );
 
-    const elapsedSeconds = Number(elapsedRows[0].elapsedSeconds);
+    const elapsedSeconds = Math.max(
+      0,
+      Number(elapsedRows[0]?.elapsedSeconds || 0)
+    );
 
-    const oldGasBalance = Number(economy.gas_balance);
+    const oldGasBalance = Math.max(
+      0,
+      Number(economy.gas_balance || 0)
+    );
+
     const consumed = Math.min(oldGasBalance, elapsedSeconds);
     const remainingGas = oldGasBalance - consumed;
     const updatedGasBalance = remainingGas + earnedGas;
 
+    const totalConsumed =
+      Number(economy.gas_consumed || 0) + consumed;
+
+    // Process all Collatz periods funded by the gas being consumed.
+    // The economy row is already locked by this transaction.
+    const collatzResult = await processCollatzPeriods(
+      conn,
+      economy,
+      totalConsumed
+    );
+
+    if (!collatzResult || collatzResult.balance === undefined) {
+      throw new Error('Collatz engine did not return the updated balance.');
+    }
+
+    const [linkedWalletRows] = await conn.execute(
+      `SELECT currency, wallet_type
+       FROM player_wallets
+       WHERE id = ? AND player_id = ? AND status = 'active'`,
+      [economy.wallet_id, playerId]
+    );
+
+    if (!linkedWalletRows.length) {
+      throw new Error('Linked wallet for treasury reservation was not found.');
+    }
+
+    const linkedWallet = linkedWalletRows[0];
+
+    const [reservationRows] = await conn.execute(
+      `SELECT id, reserved_amount, payout_cap, status
+       FROM house_treasury_reservations
+       WHERE game_session_id = ?
+       FOR UPDATE`,
+      [sessionId]
+    );
+
+    if (!reservationRows.length ||
+        reservationRows[0].status !== 'reserved') {
+      await conn.rollback();
+      return res.status(409).json({
+        success: false,
+        message: 'Active game has no valid payout reservation and requires reconciliation.'
+      });
+    }
+
+    const payoutCapCents = treasuryCents(reservationRows[0].payout_cap);
+    const reservedCents = treasuryCents(reservationRows[0].reserved_amount);
+
+    // The full payout cap must remain reserved for the entire game.
+    if (reservedCents !== payoutCapCents) {
+      throw new Error(
+        'Game payout reservation does not match its fixed payout cap; reconciliation required.'
+      );
+    }
+
+    // Additional gas does not increase the original game's payout cap
+    // or release any of its secured KES/DRN collateral.
+
     // 6. Extend this economy session only.
+    // Preserve fractional elapsed time while gas remains.
+    // If gas was exhausted, restart its clock from now.
     await conn.execute(
       `UPDATE economy_sessions
-       SET gas_consumed = gas_consumed + ?,
-           gas_purchased = gas_purchased + ?,
+       SET gas_consumed = COALESCE(gas_consumed, 0) + ?,
+           gas_purchased = COALESCE(gas_purchased, 0) + ?,
            gas_balance = ?,
-           last_gas_update = NOW(6),
-           duration_seconds = duration_seconds + ?,
+           last_gas_update = CASE
+             WHEN ? > 0 THEN TIMESTAMPADD(
+               SECOND,
+               ?,
+               COALESCE(last_gas_update, started_at)
+             )
+             ELSE NOW(6)
+           END,
+           duration_seconds = COALESCE(duration_seconds, 0) + ?,
            expires_at = TIMESTAMPADD(
              SECOND,
              ?,
@@ -1588,6 +1993,8 @@ router.post('/game/score-gas', async (req, res) => {
         consumed,
         earnedGas,
         updatedGasBalance,
+        remainingGas,
+        consumed,
         earnedGas,
         earnedGas,
         economy.id,
@@ -1875,13 +2282,35 @@ router.post('/score-bonus', async (req, res) => {
       totalConsumed
     );
 
-    const finalBalance = Number(result.balance);
+    const [reservationRows] = await conn.execute(
+      `SELECT id, reserved_amount, payout_cap, status
+       FROM house_treasury_reservations
+       WHERE game_session_id = ?
+       FOR UPDATE`,
+      [sessionId]
+    );
 
-    if (!Number.isFinite(finalBalance) || finalBalance < 0) {
+    if (!reservationRows.length || reservationRows[0].status !== 'reserved') {
+      throw new Error(
+        'Game payout reservation missing; this legacy session requires reconciliation.'
+      );
+    }
+
+    const reservation = reservationRows[0];
+    const payoutCapCents = treasuryCents(reservation.payout_cap);
+    const rawFinalBalance = Number(result.balance);
+
+    if (!Number.isFinite(rawFinalBalance) || rawFinalBalance < 0) {
       throw new Error('Invalid final economy balance.');
     }
 
-    const economyReturn = finalBalance.toFixed(2);
+    const rawFinalCents = treasuryCents(rawFinalBalance.toFixed(8));
+    const finalBalanceCents = rawFinalCents < payoutCapCents
+      ? rawFinalCents
+      : payoutCapCents;
+
+    const economyReturn = treasuryDecimal(finalBalanceCents);
+    const finalBalance = Number(economyReturn);
 
     await conn.execute(
       `INSERT INTO economy_snapshots (
@@ -1905,19 +2334,217 @@ router.post('/score-bonus', async (req, res) => {
       [finalBalance, totalConsumed, remainingGas, economy.id]
     );
 
+    if (!economy.wallet_id) {
+      throw new Error('Economy session has no linked wallet.');
+    }
+
     const [walletRows] = await conn.execute(
-      `SELECT id, balance
+      `SELECT id, balance, currency, wallet_type
        FROM player_wallets
-       WHERE player_id = ?
+       WHERE id = ?
+         AND player_id = ?
+         AND status = 'active'
        FOR UPDATE`,
-      [playerId]
+      [economy.wallet_id, playerId]
     );
 
     if (!walletRows.length) {
-      throw new Error('Player wallet not found.');
+      throw new Error('Linked economy wallet not found or inactive.');
     }
 
     const wallet = walletRows[0];
+
+    // HOUSE TREASURY: require the original stake entry.
+    const [stakeEntries] = await conn.execute(
+      `SELECT id FROM house_treasury_transactions
+       WHERE currency = ?
+         AND wallet_type = ?
+         AND entry_type = 'stake_in'
+         AND reference_id = ?
+       FOR UPDATE`,
+      [wallet.currency, wallet.wallet_type, sessionId]
+    );
+
+    if (!stakeEntries.length) {
+      throw new Error(
+        'House stake record missing; this legacy session requires reconciliation.'
+      );
+    }
+
+    const [alreadySettled] = await conn.execute(
+      `SELECT id FROM house_treasury_transactions
+       WHERE currency = ?
+         AND wallet_type = ?
+         AND entry_type = 'settlement_out'
+         AND reference_id = ?
+       FOR UPDATE`,
+      [wallet.currency, wallet.wallet_type, sessionId]
+    );
+
+    if (alreadySettled.length) {
+      throw new Error('House treasury settlement already recorded.');
+    }
+
+    const [treasuryRows] = await conn.execute(
+      `SELECT balance, reserved_balance FROM house_treasury_wallets
+       WHERE currency = ? AND wallet_type = ? FOR UPDATE`,
+      [wallet.currency, wallet.wallet_type]
+    );
+
+    if (!treasuryRows.length) {
+      throw new Error('House treasury wallet not found.');
+    }
+
+    const treasuryBefore = Number(treasuryRows[0].balance);
+    const payoutCents = treasuryCents(economyReturn);
+
+    const reservedCents = treasuryCents(reservation.reserved_amount);
+    const treasuryBalanceCents = treasuryCents(treasuryRows[0].balance);
+    const treasuryReservedCents = treasuryCents(treasuryRows[0].reserved_balance);
+
+    if (payoutCents > reservedCents) {
+      throw new Error('Final payout exceeds this game maximum reservation.');
+    }
+
+    if (payoutCents > treasuryBalanceCents ||
+        reservedCents > treasuryReservedCents) {
+      throw new Error('House treasury cannot cover this reserved payout.');
+    }
+
+    const [treasuryDebit] = await conn.execute(
+      `UPDATE house_treasury_wallets
+       SET balance = balance - CAST(? AS DECIMAL(18,2)),
+           reserved_balance = reserved_balance - CAST(? AS DECIMAL(18,2))
+       WHERE currency = ?
+         AND wallet_type = ?
+         AND balance >= CAST(? AS DECIMAL(18,2))
+         AND reserved_balance >= CAST(? AS DECIMAL(18,2))`,
+      [
+        economyReturn,
+        reservation.reserved_amount,
+        wallet.currency,
+        wallet.wallet_type,
+        economyReturn,
+        reservation.reserved_amount
+      ]
+    );
+
+    if (treasuryDebit.affectedRows !== 1) {
+      throw new Error('House treasury debit failed.');
+    }
+
+    const [treasuryAfterRows] = await conn.execute(
+      `SELECT balance FROM house_treasury_wallets
+       WHERE currency = ? AND wallet_type = ?`,
+      [wallet.currency, wallet.wallet_type]
+    );
+
+    const [reservationSettled] = await conn.execute(
+      `UPDATE house_treasury_reservations
+       SET status = 'settled', actual_payout = ?
+       WHERE id = ? AND status = 'reserved'`,
+      [economyReturn, reservation.id]
+    );
+
+    if (reservationSettled.affectedRows !== 1) {
+      throw new Error('Could not mark treasury reservation as settled.');
+    }
+
+    await conn.execute(
+      `INSERT INTO house_treasury_transactions (
+         id, currency, wallet_type, entry_type, amount,
+         balance_before, balance_after, reference_id, description
+       ) VALUES (?, ?, ?, 'settlement_out', ?, ?, ?, ?, ?)`,
+      [
+        crypto.randomUUID(),
+        wallet.currency,
+        wallet.wallet_type,
+        economyReturn,
+        treasuryBefore.toFixed(2),
+        String(treasuryAfterRows[0].balance),
+        sessionId,
+        'Final compounded balance paid from house treasury to player'
+      ]
+    );
+
+
+    // Carry unsold DRN and its remaining cost basis back to player inventory.
+    // No AMM trade occurs during settlement.
+    const [marketPositions] = await conn.execute(
+      `SELECT id, wallet_type, drn_balance,
+              drn_cost_basis_remaining, status, inventory_loaded
+         FROM game_market_positions
+        WHERE game_session_id = ? AND player_id = ?
+        FOR UPDATE`,
+      [sessionId, playerId]
+    );
+
+    if (marketPositions.length && marketPositions[0].status === 'active') {
+      const position = marketPositions[0];
+
+      if (Number(position.inventory_loaded) !== 1) {
+        throw new Error('Cannot settle a game whose DRN inventory was not loaded');
+      }
+
+      await conn.execute(
+        `INSERT IGNORE INTO player_drn_inventory
+           (player_id, wallet_type, currency)
+         VALUES (?, ?, 'KES')`,
+        [playerId, position.wallet_type]
+      );
+
+      const [inventoryRows] = await conn.execute(
+        `SELECT id, active_game_session_id
+           FROM player_drn_inventory
+          WHERE player_id = ? AND wallet_type = ? AND currency = 'KES'
+          FOR UPDATE`,
+        [playerId, position.wallet_type]
+      );
+
+      if (!inventoryRows.length ||
+          inventoryRows[0].active_game_session_id !== sessionId) {
+        throw new Error('Persistent DRN inventory reservation mismatch');
+      }
+
+      const [carried] = await conn.execute(
+        `UPDATE player_drn_inventory
+            SET drn_balance = drn_balance + ?,
+                cost_basis_remaining =
+                  cost_basis_remaining + ?,
+                active_game_session_id = NULL
+          WHERE id = ? AND active_game_session_id = ?`,
+        [
+          position.drn_balance,
+          position.drn_cost_basis_remaining,
+          inventoryRows[0].id,
+          sessionId
+        ]
+      );
+
+      if (carried.affectedRows !== 1) {
+        throw new Error('Could not carry DRN inventory forward');
+      }
+
+      // Preserve the session's closing DRN balance and cost basis for history.
+      const [closed] = await conn.execute(
+        `UPDATE game_market_positions
+            SET status = 'settled'
+          WHERE id = ? AND status = 'active'`,
+        [position.id]
+      );
+
+      if (closed.affectedRows !== 1) {
+        throw new Error('Could not close game market position');
+      }
+    }
+
+    // Release DRN collateral atomically with the KES settlement.
+    await releaseDrnCollateralForGame(conn, {
+      gameSessionId: sessionId,
+      actualKesPayout: economyReturn,
+      finalStatus: 'settled'
+    });
+
 
     const [balanceRows] = await conn.execute(
       `SELECT CAST(balance + ? AS DECIMAL(18,2)) AS balance_after
@@ -1955,9 +2582,32 @@ router.post('/score-bonus', async (req, res) => {
     const walletBalance = Number(balanceAfter);
 
 
-    // 6. Commit everything together.
-
+    // 6. Commit the economy settlement and wallet return first.
     await conn.commit();
+
+    // 7. Reveal the provably-fair seed only after settlement succeeds.
+    let seedRevealed = false;
+
+    try {
+      if (!economy.game_session_id) {
+        throw new Error('Missing linked game session ID.');
+      }
+
+      await conn.beginTransaction();
+
+      await revealServerSeed(conn, economy.game_session_id);
+
+      await conn.commit();
+      seedRevealed = true;
+    } catch (revealError) {
+      await conn.rollback();
+
+      console.error(
+        'Post-settlement seed revelation failed:',
+        economy.game_session_id,
+        revealError
+      );
+    }
 
     return res.json({
       success: true,
@@ -1967,7 +2617,8 @@ router.post('/score-bonus', async (req, res) => {
       bonus,
       credits: newCredits,
       economyReturn: Number(economyReturn),
-      walletBalance
+      walletBalance,
+      seedRevealed
     });
 
   } catch (err) {
@@ -1983,6 +2634,915 @@ router.post('/score-bonus', async (req, res) => {
 
   } finally {
     conn.release();
+  }
+});
+
+
+// =====================================================
+// RECORD ACTUAL 2048 MERGE EVENTS FOR ODD/EVEN TRADING
+// =====================================================
+
+router.post('/game/merge-events', async (req, res) => {
+  const playerId = req.playerId;
+  const { sessionId, eventId, mergedTile } = req.body || {};
+
+  if (!playerId) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication required'
+    });
+  }
+
+  const validEventId =
+    typeof eventId === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(eventId);
+
+  if (
+    typeof sessionId !== 'string' ||
+    !sessionId ||
+    !validEventId ||
+    !Number.isSafeInteger(mergedTile) ||
+    mergedTile < 2 ||
+    mergedTile > 2 ** 30 ||
+    !Number.isInteger(Math.log2(mergedTile))
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid merge event'
+    });
+  }
+
+  const conn = await pool.getConnection();
+
+  try {
+    await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+    await conn.beginTransaction();
+
+    const [games] = await conn.execute(
+      `SELECT id, trading_position, completed_at
+       FROM game_sessions
+       WHERE id = ? AND player_id = ?
+       FOR UPDATE`,
+      [sessionId, playerId]
+    );
+
+    if (!games.length) {
+      await conn.rollback();
+      return res.status(404).json({
+        success: false,
+        message: 'Game session not found'
+      });
+    }
+
+    const game = games[0];
+
+    if (game.completed_at || !game.trading_position) {
+      await conn.rollback();
+      return res.status(409).json({
+        success: false,
+        message: 'Game is completed or has no trading position'
+      });
+    }
+
+    const [existing] = await conn.execute(
+      `SELECT merge_sequence, merged_tile, collatz_seed,
+              odd_transitions, even_transitions, collatz_steps
+       FROM game_merge_events
+       WHERE game_session_id = ? AND event_id = ?
+       LIMIT 1`,
+      [sessionId, eventId]
+    );
+
+    if (existing.length) {
+      const saved = existing[0];
+
+      if (Number(saved.merged_tile) !== mergedTile) {
+        await conn.rollback();
+        return res.status(409).json({
+          success: false,
+          message: 'Event ID already belongs to a different merge'
+        });
+      }
+
+      await conn.commit();
+
+      return res.json({
+        success: true,
+        duplicate: true,
+        position: game.trading_position,
+        event: {
+          mergeSequence: Number(saved.merge_sequence),
+          mergedTile: Number(saved.merged_tile),
+          seed: String(saved.collatz_seed),
+          oddTransitions: Number(saved.odd_transitions),
+          evenTransitions: Number(saved.even_transitions),
+          collatzSteps: Number(saved.collatz_steps)
+        }
+      });
+    }
+
+    const [sequenceRows] = await conn.execute(
+      `SELECT COALESCE(MAX(merge_sequence), 0) + 1 AS next_sequence
+       FROM game_merge_events
+       WHERE game_session_id = ?`,
+      [sessionId]
+    );
+
+    const mergeSequence = Number(sequenceRows[0].next_sequence);
+
+    const {
+      calculateMergeTrajectory
+    } = require('../services/game-merge-trading');
+
+    // Every new ODD/EVEN merge uses accelerated Collatz transitions:
+    // odd: n = (3n + 1) / 2
+    // even: n = n / 2
+    const trajectory = calculateMergeTrajectory(
+      mergedTile,
+      mergeSequence
+    );
+
+    // Lock the linked economy session, using the same lock as the gas worker.
+    const [economyRows] = await conn.execute(
+      `SELECT *
+         FROM economy_sessions
+        WHERE game_session_id = ?
+          AND player_id = ?
+          AND status = 'active'
+          AND interest_mode = 'collatz'
+        ORDER BY id DESC
+        LIMIT 1
+        FOR UPDATE`,
+      [sessionId, playerId]
+    );
+
+    if (!economyRows.length) {
+      await conn.rollback();
+      return res.status(409).json({
+        success: false,
+        message: 'No active Collatz economy session exists for this game'
+      });
+    }
+
+    const economy = economyRows[0];
+
+    // Find the next period that has not already been compounded.
+    const [periodRows] = await conn.execute(
+      `SELECT COALESCE(MAX(period_index), 0) AS latest_period
+         FROM economy_rate_periods
+        WHERE session_id = ?`,
+      [economy.id]
+    );
+
+    const latestPeriod = Number(periodRows[0].latest_period || 0);
+    const gasBalance = Number(economy.gas_balance || 0);
+    let periodIndex;
+
+    if (gasBalance > 0) {
+      const [elapsedRows] = await conn.execute(
+        `SELECT GREATEST(
+            0,
+            TIMESTAMPDIFF(
+              SECOND,
+              COALESCE(last_gas_update, started_at),
+              LEAST(NOW(6), COALESCE(expires_at, NOW(6)))
+            )
+         ) AS elapsed_seconds
+         FROM economy_sessions
+         WHERE id = ?`,
+        [economy.id]
+      );
+
+      const elapsed = Math.min(
+        gasBalance,
+        Math.max(0, Number(elapsedRows[0]?.elapsed_seconds || 0))
+      );
+
+      const effectiveRuntime =
+        Number(economy.gas_consumed || 0) + elapsed;
+
+      periodIndex = Math.max(
+        latestPeriod + 1,
+        Math.floor(effectiveRuntime / 5) + 1
+      );
+    } else {
+      // No gas means the engine clock is paused.
+      periodIndex = latestPeriod + 1;
+    }
+
+    await conn.execute(
+      `INSERT INTO game_merge_events (
+         game_session_id, event_id, merge_sequence,
+         merged_tile, collatz_seed, odd_transitions,
+         even_transitions, collatz_steps, period_index
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        sessionId,
+        eventId,
+        mergeSequence,
+        mergedTile,
+        trajectory.seed,
+        trajectory.oddTransitions,
+        trajectory.evenTransitions,
+        trajectory.collatzSteps,
+        periodIndex
+      ]
+    );
+
+    await conn.commit();
+
+    return res.status(201).json({
+      success: true,
+      duplicate: false,
+      position: game.trading_position,
+      event: {
+        mergeSequence,
+        mergedTile,
+        seed: trajectory.seed,
+        oddTransitions: trajectory.oddTransitions,
+        evenTransitions: trajectory.evenTransitions,
+        collatzSteps: trajectory.collatzSteps,
+        periodIndex
+      }
+    });
+
+  } catch (err) {
+    await conn.rollback();
+    console.error('Merge event recording error:', err);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Could not record merge event'
+    });
+
+  } finally {
+    conn.release();
+  }
+});
+
+
+
+
+// Record every successful board move for gameplay-driven rate smoothing.
+
+router.post('/game/move-events', async (req, res) => {
+  let conn;
+  let transactionStarted = false;
+
+  const units = (value, decimals) => {
+    const text = String(value ?? '0').trim();
+    const match = /^(\d+)(?:\.(\d+))?$/.exec(text);
+    if (!match) throw new Error('Invalid decimal value');
+    return BigInt(match[1]) * (10n ** BigInt(decimals)) +
+      BigInt(((match[2] || '').slice(0, decimals)).padEnd(decimals, '0') || '0');
+  };
+
+  const fmt = (value, decimals) => {
+    const negative = value < 0n;
+    const n = negative ? -value : value;
+    const scale = 10n ** BigInt(decimals);
+    return `${negative ? '-' : ''}${n / scale}.${String(n % scale).padStart(decimals, '0')}`;
+  };
+
+  const minBig = (...values) => values.reduce((a, b) => a < b ? a : b);
+  const price = (kes, drn) => drn > 0n
+    ? ((Number(kes) / 100) / (Number(drn) / 1e8)).toFixed(12)
+    : null;
+
+  try {
+    const playerId =
+      req.playerId ||
+      req.user?.playerId ||
+      req.user?.id ||
+      req.auth?.playerId ||
+      req.player?.id;
+
+    const { sessionId, eventId, mergeCount, mergedTiles = [] } = req.body || {};
+
+    const uuidPattern =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+    if (!playerId || !uuidPattern.test(String(sessionId || '')) ||
+        !uuidPattern.test(String(eventId || '')) ||
+        !Number.isInteger(mergeCount) || mergeCount < 0 || mergeCount > 64 ||
+        !Array.isArray(mergedTiles) || mergedTiles.length !== mergeCount ||
+        mergedTiles.some(v => !Number.isSafeInteger(v) || v < 2)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid move-event payload'
+      });
+    }
+
+    const mergeValue = mergedTiles.reduce((sum, value) => sum + value, 0);
+    if (!Number.isSafeInteger(mergeValue)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid merged tile total'
+      });
+    }
+
+    conn = await pool.getConnection();
+    await conn.beginTransaction();
+    transactionStarted = true;
+
+    const [games] = await conn.execute(
+      `SELECT id, completed_at
+         FROM game_sessions
+        WHERE id = ? AND player_id = ?
+        FOR UPDATE`,
+      [sessionId, playerId]
+    );
+
+    if (!games.length || games[0].completed_at) {
+      await conn.rollback();
+      transactionStarted = false;
+      return res.status(404).json({
+        success: false,
+        message: 'Active game session not found'
+      });
+    }
+
+    const [duplicates] = await conn.execute(
+      `SELECT event_id, merge_count, period_index
+         FROM game_move_events
+        WHERE game_session_id = ? AND event_id = ?`,
+      [sessionId, eventId]
+    );
+
+    if (duplicates.length) {
+      if (Number(duplicates[0].merge_count) !== mergeCount) {
+        await conn.rollback();
+        transactionStarted = false;
+        return res.status(409).json({
+          success: false,
+          message: 'Move event ID already used with different data'
+        });
+      }
+
+      await conn.commit();
+      transactionStarted = false;
+      return res.json({
+        success: true,
+        duplicate: true,
+        periodIndex: Number(duplicates[0].period_index)
+      });
+    }
+
+    const [economies] = await conn.execute(
+      `SELECT id, gas_balance, gas_consumed, started_at,
+              last_gas_update, expires_at, current_balance, base_balance
+         FROM economy_sessions
+        WHERE game_session_id = ?
+          AND player_id = ?
+          AND status = 'active'
+          AND interest_mode = 'collatz'
+        ORDER BY id DESC
+        LIMIT 1
+        FOR UPDATE`,
+      [sessionId, playerId]
+    );
+
+    if (!economies.length) {
+      await conn.rollback();
+      transactionStarted = false;
+      return res.status(409).json({
+        success: false,
+        message: 'No active Collatz economy session'
+      });
+    }
+
+    const economy = economies[0];
+
+    const [periodRows] = await conn.execute(
+      `SELECT COALESCE(MAX(period_index), 0) AS latest_period
+         FROM economy_rate_periods
+        WHERE session_id = ?`,
+      [economy.id]
+    );
+
+    const latestPeriod = Number(periodRows[0].latest_period || 0);
+    const gasBalance = Number(economy.gas_balance || 0);
+    let periodIndex;
+
+    if (gasBalance > 0) {
+      const [elapsedRows] = await conn.execute(
+        `SELECT GREATEST(
+            0,
+            TIMESTAMPDIFF(
+              SECOND,
+              COALESCE(last_gas_update, started_at),
+              LEAST(NOW(6), COALESCE(expires_at, NOW(6)))
+            )
+         ) AS elapsed_seconds
+         FROM economy_sessions
+        WHERE id = ?`,
+        [economy.id]
+      );
+
+      const elapsed = Math.min(
+        gasBalance,
+        Math.max(0, Number(elapsedRows[0]?.elapsed_seconds || 0))
+      );
+
+      const runtime = Number(economy.gas_consumed || 0) + elapsed;
+      periodIndex = Math.max(latestPeriod + 1, Math.floor(runtime / 5) + 1);
+    } else {
+      periodIndex = latestPeriod + 1;
+    }
+
+    const [sequenceRows] = await conn.execute(
+      `SELECT COALESCE(MAX(move_sequence), 0) + 1 AS next_sequence
+         FROM game_move_events
+        WHERE game_session_id = ?`,
+      [sessionId]
+    );
+
+    const moveSequence = Number(sequenceRows[0].next_sequence);
+
+    await conn.execute(
+      `INSERT INTO game_move_events (
+         game_session_id, event_id, move_sequence,
+         merge_count, period_index
+       ) VALUES (?, ?, ?, ?, ?)`,
+      [sessionId, eventId, moveSequence, mergeCount, periodIndex]
+    );
+
+    // Position and reservation are scoped to the same game and environment.
+    const [reservations] = await conn.execute(
+      `SELECT currency, wallet_type, payout_cap, status
+         FROM house_treasury_reservations
+        WHERE game_session_id = ?
+        FOR UPDATE`,
+      [sessionId]
+    );
+
+    let tradeSide = 'none';
+    let kesAmount = 0n;
+    let drnAmount = 0n;
+    let priceBefore = null;
+    let priceAfter = null;
+
+    if (reservations.length && reservations[0].status === 'reserved' &&
+        reservations[0].currency === 'KES') {
+      const reservation = reservations[0];
+      const walletType = reservation.wallet_type;
+
+      await conn.execute(
+        `INSERT IGNORE INTO game_market_positions
+           (game_session_id, player_id, wallet_type, currency)
+         VALUES (?, ?, ?, 'KES')`,
+        [sessionId, playerId, walletType]
+      );
+
+      const [positions] = await conn.execute(
+        `SELECT *
+           FROM game_market_positions
+          WHERE game_session_id = ? AND player_id = ?
+          FOR UPDATE`,
+        [sessionId, playerId]
+      );
+
+      let position = positions[0];
+      if (!position) {
+        throw new Error('Game market position was not created');
+      }
+
+      // Load persistent player DRN exactly once into this game session.
+      if (Number(position.inventory_loaded) !== 1) {
+        await conn.execute(
+          `INSERT IGNORE INTO player_drn_inventory
+             (player_id, wallet_type, currency)
+           VALUES (?, ?, 'KES')`,
+          [playerId, walletType]
+        );
+
+        const [inventoryRows] = await conn.execute(
+          `SELECT id, drn_balance, cost_basis_remaining,
+                  active_game_session_id
+             FROM player_drn_inventory
+            WHERE player_id = ? AND wallet_type = ? AND currency = 'KES'
+            FOR UPDATE`,
+          [playerId, walletType]
+        );
+
+        if (!inventoryRows.length) {
+          throw new Error('Persistent DRN inventory could not be loaded');
+        }
+
+        const inventory = inventoryRows[0];
+        if (inventory.active_game_session_id &&
+            inventory.active_game_session_id !== sessionId) {
+          throw new Error('DRN inventory is already reserved by another game');
+        }
+
+        const [claimed] = await conn.execute(
+          `UPDATE player_drn_inventory
+              SET active_game_session_id = ?
+            WHERE id = ?
+              AND (active_game_session_id IS NULL
+                   OR active_game_session_id = ?)`,
+          [sessionId, inventory.id, sessionId]
+        );
+
+        if (claimed.affectedRows !== 1) {
+          throw new Error('Could not reserve persistent DRN inventory');
+        }
+
+        const [loaded] = await conn.execute(
+          `UPDATE game_market_positions
+              SET drn_balance = drn_balance + ?,
+                  drn_cost_basis_remaining =
+                    drn_cost_basis_remaining + ?,
+                  drn_opening_balance = ?,
+                  drn_opening_cost_basis = ?,
+                  inventory_loaded = 1
+            WHERE id = ? AND inventory_loaded = 0`,
+          [
+            inventory.drn_balance,
+            inventory.cost_basis_remaining,
+            inventory.drn_balance,
+            inventory.cost_basis_remaining,
+            position.id
+          ]
+        );
+
+        if (loaded.affectedRows !== 1) {
+          throw new Error('Could not load DRN into game position');
+        }
+
+        const [debitInventory] = await conn.execute(
+          `UPDATE player_drn_inventory
+              SET drn_balance = 0,
+                  cost_basis_remaining = 0
+            WHERE id = ? AND active_game_session_id = ?`,
+          [inventory.id, sessionId]
+        );
+
+        if (debitInventory.affectedRows !== 1) {
+          throw new Error('Could not transfer DRN inventory to game session');
+        }
+
+        const [refreshed] = await conn.execute(
+          `SELECT *
+             FROM game_market_positions
+            WHERE id = ?
+            FOR UPDATE`,
+          [position.id]
+        );
+        position = refreshed[0];
+      }
+
+      const [treasuries] = await conn.execute(
+        `SELECT balance, reserved_balance
+           FROM house_treasury_wallets
+          WHERE currency = 'KES' AND wallet_type = ?
+          FOR UPDATE`,
+        [walletType]
+      );
+
+      const [pools] = await conn.execute(
+        `SELECT kes_reserve, drn_reserve
+           FROM network_liquidity_pools
+          WHERE wallet_type = ? AND quote_currency = 'KES'
+          FOR UPDATE`,
+        [walletType]
+      );
+
+      if (treasuries.length && pools.length) {
+        const treasury = treasuries[0];
+        const poolRow = pools[0];
+
+        const kesBefore = units(poolRow.kes_reserve, 2);
+        const drnBefore = units(poolRow.drn_reserve, 8);
+        const treasuryBefore = units(treasury.balance, 2);
+        const reservedTreasury = units(treasury.reserved_balance, 2);
+        const treasuryAvailable = treasuryBefore > reservedTreasury
+          ? treasuryBefore - reservedTreasury : 0n;
+
+        priceBefore = price(kesBefore, drnBefore);
+
+        // Use the original committed game investment as the total
+        // market budget ceiling. Never debit the player's wallet again.
+        const investmentBudget = units(economy.base_balance, 2);
+        const alreadySpent = units(position.kes_spent, 2);
+        const remainingInvestment = investmentBudget > alreadySpent
+          ? investmentBudget - alreadySpent : 0n;
+        const positionInventory = units(position.drn_balance, 8);
+
+        const feeDenominator = 10000n;
+        const feeMultiplier = 9970n;
+
+        if ((mergeValue > 0 || positionInventory === 0n) &&
+            kesBefore > 0n && drnBefore > 0n) {
+          // Bootstrap the first move with 1% of committed investment,
+          // with a KES 1 minimum. Later merges scale buys by merge value.
+          // Dynamic buy percentage: merge count and average tile value.
+          const averageMergeValue = mergeCount > 0
+            ? mergeValue / mergeCount
+            : 0;
+
+          const buyPercent = mergeCount > 0
+            ? Math.min(20, 1 + 2 * mergeCount +
+                Math.max(0, Math.log2(Math.max(2, averageMergeValue) / 2)))
+            : Math.min(5, 1 + Math.max(0, moveSequence - 1) * 0.5);
+
+          const buyBps = BigInt(Math.round(buyPercent * 100));
+          let requestedKes = remainingInvestment * buyBps / 10000n;
+
+          if (remainingInvestment > 0n && requestedKes < 1n) {
+            requestedKes = 1n;
+          }
+
+          // Treasury-first buy authorization:
+          // never use reserved payout collateral or exceed this game's budget.
+          const buyKes = minBig(
+            requestedKes, remainingInvestment, treasuryAvailable
+          );
+
+          if (
+            buyKes > 0n &&
+            treasuryBefore - buyKes >= reservedTreasury
+          ) {
+            const netKes = buyKes * feeMultiplier / feeDenominator;
+            const boughtDrn = drnBefore * netKes / (kesBefore + netKes);
+
+            if (boughtDrn > 0n && boughtDrn < drnBefore) {
+              const kesAfter = kesBefore + buyKes;
+              const drnAfter = drnBefore - boughtDrn;
+              const treasuryAfter = treasuryBefore - buyKes;
+
+              const [debit] = await conn.execute(
+                `UPDATE house_treasury_wallets
+                    SET balance = ?
+                  WHERE currency = 'KES'
+                    AND wallet_type = ?
+                    AND balance - reserved_balance >= ?`,
+                [fmt(treasuryAfter, 2), walletType, fmt(buyKes, 2)]
+              );
+
+              if (debit.affectedRows !== 1) {
+                throw new Error('Unreserved treasury liquidity changed during market funding');
+              }
+
+              await conn.execute(
+                `UPDATE network_liquidity_pools
+                    SET kes_reserve = ?, drn_reserve = ?
+                  WHERE wallet_type = ? AND quote_currency = 'KES'`,
+                [fmt(kesAfter, 2), fmt(drnAfter, 8), walletType]
+              );
+
+              await conn.execute(
+                `INSERT INTO game_market_treasury_ledger
+                   (game_session_id, event_id, wallet_type, entry_type,
+                    amount, balance_before, balance_after)
+                 VALUES (?, ?, ?, 'market_funding', ?, ?, ?)`,
+                [sessionId, eventId, walletType, fmt(buyKes, 2),
+                 fmt(treasuryBefore, 2), fmt(treasuryAfter, 2)]
+              );
+
+              await conn.execute(
+                `UPDATE game_market_positions
+                    SET kes_budget = GREATEST(kes_budget, ?),
+                        kes_spent = kes_spent + ?,
+                        drn_balance = drn_balance + ?,
+                        drn_bought = drn_bought + ?,
+                        drn_cost_basis_remaining =
+                          drn_cost_basis_remaining + ?
+                  WHERE game_session_id = ?`,
+                [fmt(investmentBudget, 2), fmt(buyKes, 2),
+                 fmt(boughtDrn, 8), fmt(boughtDrn, 8),
+                 fmt(buyKes, 2), sessionId]
+              );
+
+              tradeSide = 'buy';
+              kesAmount = buyKes;
+              drnAmount = boughtDrn;
+
+              await recordNativeTokenMarketPrice(conn, walletType, 'game_move_buy', eventId);
+              priceAfter = price(kesAfter, drnAfter);
+            }
+          }
+        } else if (drnBefore > 0n && kesBefore > 0n) {
+          // A non-merge move trims 1% of this session's own DRN inventory.
+          const inventory = positionInventory;
+
+          // Count consecutive non-merge moves, including this move.
+          const [recentMoves] = await conn.execute(
+            `SELECT merge_count
+               FROM game_market_events
+              WHERE game_session_id = ?
+                AND move_sequence < ?
+              ORDER BY move_sequence DESC
+              LIMIT 10`,
+            [sessionId, moveSequence]
+          );
+
+          let nonMergeStreak = 1;
+          for (const previousMove of recentMoves) {
+            if (Number(previousMove.merge_count) === 0) {
+              nonMergeStreak++;
+            } else {
+              break;
+            }
+          }
+
+          // Dynamic sell pressure: 1% initially, +1.5 points per
+          // consecutive non-merge, capped at 15%.
+          const sellPercent = Math.min(15, 1 + (nonMergeStreak - 1) * 1.5);
+          const sellBps = BigInt(Math.round(sellPercent * 100));
+          const percentageSell = inventory * sellBps / 10000n;
+
+          // Smallest gross DRN sale that can return at least KES 0.01.
+          let minimumSellForCent = 0n;
+          if (kesBefore > 1n) {
+            const minimumNetDrn =
+              (drnBefore + kesBefore - 2n) / (kesBefore - 1n);
+            minimumSellForCent =
+              (minimumNetDrn * feeDenominator + feeMultiplier - 1n) /
+              feeMultiplier;
+          }
+
+          let sellDrn = percentageSell > minimumSellForCent
+            ? percentageSell
+            : minimumSellForCent;
+
+          if (sellDrn > inventory) sellDrn = inventory;
+
+          if (sellDrn > 0n && sellDrn < drnBefore) {
+            const netDrn = sellDrn * feeMultiplier / feeDenominator;
+            const receivedKes = kesBefore * netDrn / (drnBefore + netDrn);
+
+            if (receivedKes > 0n && receivedKes < kesBefore) {
+              const kesAfter = kesBefore - receivedKes;
+              const drnAfter = drnBefore + sellDrn;
+              const treasuryAfter = treasuryBefore + receivedKes;
+
+              await conn.execute(
+                `UPDATE network_liquidity_pools
+                    SET kes_reserve = ?, drn_reserve = ?
+                  WHERE wallet_type = ? AND quote_currency = 'KES'`,
+                [fmt(kesAfter, 2), fmt(drnAfter, 8), walletType]
+              );
+
+              await conn.execute(
+                `UPDATE house_treasury_wallets
+                    SET balance = ?
+                  WHERE currency = 'KES' AND wallet_type = ?`,
+                [fmt(treasuryAfter, 2), walletType]
+              );
+
+              await conn.execute(
+                `INSERT INTO game_market_treasury_ledger
+                   (game_session_id, event_id, wallet_type, entry_type,
+                    amount, balance_before, balance_after)
+                 VALUES (?, ?, ?, 'market_return', ?, ?, ?)`,
+                [sessionId, eventId, walletType, fmt(receivedKes, 2),
+                 fmt(treasuryBefore, 2), fmt(treasuryAfter, 2)]
+              );
+
+              await conn.execute(
+                `UPDATE game_market_positions
+                    SET drn_balance = drn_balance - ?,
+                        drn_sold = drn_sold + ?,
+                        kes_returned = kes_returned + ?,
+                        drn_cost_basis_remaining =
+                          GREATEST(0, drn_cost_basis_remaining - ?),
+                        realized_pnl = realized_pnl + ?
+                  WHERE game_session_id = ?
+                    AND drn_balance >= ?`,
+                [
+                  fmt(sellDrn, 8),
+                  fmt(sellDrn, 8),
+                  fmt(receivedKes, 2),
+                  fmt(
+                    units(position.drn_cost_basis_remaining, 2) * sellDrn /
+                    (positionInventory || 1n),
+                    2
+                  ),
+                  fmt(
+                    receivedKes -
+                    (
+                      units(position.drn_cost_basis_remaining, 2) * sellDrn /
+                      (positionInventory || 1n)
+                    ),
+                    2
+                  ),
+                  sessionId,
+                  fmt(sellDrn, 8)
+                ]
+              );
+
+              tradeSide = 'sell';
+              kesAmount = receivedKes;
+              drnAmount = sellDrn;
+
+              await recordNativeTokenMarketPrice(conn, walletType, 'game_move_sell', eventId);
+              priceAfter = price(kesAfter, drnAfter);
+            }
+          }
+        }
+      }
+    }
+
+    await conn.execute(
+      `INSERT INTO game_market_events
+         (game_session_id, event_id, move_sequence, merge_count,
+          merge_value, efficiency_score, trade_side, kes_amount,
+          drn_amount, price_before, price_after)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        sessionId, eventId, moveSequence, mergeCount, mergeValue,
+        mergeCount > 0 ? (mergeValue / mergeCount).toFixed(6) : '0.000000',
+        tradeSide, fmt(kesAmount, 2), fmt(drnAmount, 8),
+        priceBefore, priceAfter
+      ]
+    );
+
+    await conn.commit();
+    transactionStarted = false;
+
+    return res.status(201).json({
+      success: true,
+      duplicate: false,
+      moveSequence,
+      periodIndex,
+      market: {
+        trade_side: tradeSide,
+        merge_value: mergeValue,
+        kes_amount: fmt(kesAmount, 2),
+        drn_amount: fmt(drnAmount, 8),
+        price_before: priceBefore,
+        price_after: priceAfter
+      }
+    });
+  } catch (err) {
+    if (conn && transactionStarted) {
+      await conn.rollback();
+      transactionStarted = false;
+    }
+
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({
+        success: false,
+        message: 'Duplicate move event'
+      });
+    }
+
+    console.error('Move event recording error:', err);
+    return res.status(500).json({
+      success: false,
+      message: 'Could not record move event'
+    });
+  } finally {
+    if (conn) conn.release();
+  }
+});
+
+
+// PROVABLY FAIR: create commitment before player selects ODD/EVEN.
+router.post('/game/fairness/commit', async (req, res) => {
+  let conn;
+
+  try {
+    const playerId =
+      req.playerId ||
+      req.user?.playerId ||
+      req.user?.id ||
+      req.auth?.playerId ||
+      req.player?.id;
+
+    if (!playerId) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authenticated player identity not found'
+      });
+    }
+
+    conn = await pool.getConnection();
+    await conn.beginTransaction();
+
+    const commitment = await createCommitment(conn, playerId);
+
+    await conn.commit();
+
+    return res.json({
+      success: true,
+      commitmentId: commitment.commitmentId,
+      serverSeedHash: commitment.serverSeedHash,
+      status: 'committed'
+    });
+  } catch (error) {
+    if (conn) await conn.rollback();
+
+    console.error('Fairness commitment error:', error);
+
+    return res.status(500).json({
+      success: false,
+      message: 'Could not create fairness commitment'
+    });
+  } finally {
+    if (conn) conn.release();
   }
 });
 

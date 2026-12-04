@@ -1,13 +1,171 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import {
+  createChart,
+  CandlestickSeries
+} from 'lightweight-charts'
 import {
   getWallet,
   createWallet,
   getWalletTransactions,
   depositRealWallet,
+  fundDemoWallet,
   transferWallet,
   getNativeWallet,
-  getNativeWalletTransactions
+  getNativeWalletTransactions,
+  swapNativeToken,
+  getNativeTokenMarketRate,
+  getNativeTokenMarketHistory
 } from '../api/api'
+
+
+function DrnTradingChart({ candles, timeframe, formatPrice }) {
+  const containerRef = useRef(null)
+  const chartRef = useRef(null)
+  const seriesRef = useRef(null)
+  const fittedRef = useRef(false)
+  const previousTimeframeRef = useRef(timeframe)
+
+  useEffect(() => {
+    if (!containerRef.current) return
+
+    const chart = createChart(containerRef.current, {
+      width: containerRef.current.clientWidth || 600,
+      height: containerRef.current.clientHeight || 480,
+      layout: {
+        background: { color: '#0b1220' },
+        textColor: '#aebbd0',
+        fontFamily: 'Arial, sans-serif',
+        fontSize: 12
+      },
+      grid: {
+        vertLines: { color: 'rgba(148,163,184,.07)' },
+        horzLines: { color: 'rgba(148,163,184,.10)' }
+      },
+      crosshair: {
+        mode: 0,
+        vertLine: {
+          color: '#94a3b8',
+          width: 1,
+          style: 2,
+          labelBackgroundColor: '#334155'
+        },
+        horzLine: {
+          color: '#94a3b8',
+          width: 1,
+          style: 2,
+          labelBackgroundColor: '#334155'
+        }
+      },
+      rightPriceScale: {
+        borderColor: 'rgba(148,163,184,.25)',
+        scaleMargins: { top: 0.08, bottom: 0.08 }
+      },
+      timeScale: {
+        borderColor: 'rgba(148,163,184,.25)',
+        timeVisible: true,
+        secondsVisible: timeframe === '1m',
+        rightOffset: 5,
+        barSpacing: 8,
+        minBarSpacing: 2
+      },
+      localization: {
+        priceFormatter: price => `KES ${formatPrice(price)}`
+      },
+      handleScroll: {
+        mouseWheel: true,
+        pressedMouseMove: true,
+        horzTouchDrag: true
+      },
+      handleScale: {
+        axisPressedMouseMove: true,
+        mouseWheel: true,
+        pinch: true
+      }
+    })
+
+    const candleSeries = chart.addSeries(CandlestickSeries, {
+      upColor: '#089981',
+      downColor: '#f23645',
+      borderUpColor: '#089981',
+      borderDownColor: '#f23645',
+      wickUpColor: '#089981',
+      wickDownColor: '#f23645',
+      priceLineVisible: true,
+      lastValueVisible: true,
+      priceFormat: {
+        type: 'price',
+        precision: 8,
+        minMove: 0.00000001
+      }
+    })
+
+    chartRef.current = chart
+    seriesRef.current = candleSeries
+
+    const resizeObserver = new ResizeObserver(() => {
+      if (containerRef.current) {
+        chart.applyOptions({
+          width: containerRef.current.clientWidth,
+          height: containerRef.current.clientHeight
+        })
+      }
+    })
+
+    resizeObserver.observe(containerRef.current)
+
+    return () => {
+      resizeObserver.disconnect()
+      chart.remove()
+      chartRef.current = null
+      seriesRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!seriesRef.current || !chartRef.current) return
+
+    const data = candles
+      .filter(c => Number.isFinite(c.timestamp) &&
+        [c.open, c.high, c.low, c.close].every(Number.isFinite))
+      .sort((a, b) => a.timestamp - b.timestamp)
+      .map(c => ({
+        time: Math.floor(c.timestamp / 1000),
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close
+      }))
+
+    seriesRef.current.setData(data)
+
+    chartRef.current.applyOptions({
+      timeScale: {
+        secondsVisible: timeframe === '1m'
+      }
+    })
+
+    if (!fittedRef.current ||
+        previousTimeframeRef.current !== timeframe) {
+      chartRef.current.timeScale().fitContent()
+      fittedRef.current = true
+      previousTimeframeRef.current = timeframe
+    }
+  }, [candles, timeframe])
+
+  return (
+    <div
+      ref={containerRef}
+      role="img"
+      aria-label={`DRN/KES candlestick chart using ${timeframe} candles`}
+      style={{
+        width: '100%',
+        height: 'clamp(220px, calc(100dvh - 150px), 620px)',
+        background: '#0b1220'
+      }}
+    />
+  )
+}
 
 export default function FinancialWallet() {
   const [wallets, setWallets] = useState([])
@@ -19,6 +177,8 @@ export default function FinancialWallet() {
   const [walletType, setWalletType] = useState('demo')
   const [walletName, setWalletName] = useState('My Demo Wallet')
   const [depositAmount, setDepositAmount] = useState('1000')
+  const [demoFunding, setDemoFunding] = useState(false)
+  const [demoFundMessage, setDemoFundMessage] = useState('')
   const [transferFromId, setTransferFromId] = useState('')
   const [transferToId, setTransferToId] = useState('')
   const [transferAmount, setTransferAmount] = useState('')
@@ -31,6 +191,17 @@ export default function FinancialWallet() {
   const [nativeTransactions, setNativeTransactions] = useState([])
   const [nativeLoading, setNativeLoading] = useState(true)
   const [nativeError, setNativeError] = useState('')
+  const [swapSide, setSwapSide] = useState('buy')
+  const [swapAmount, setSwapAmount] = useState('')
+  const [swapLoading, setSwapLoading] = useState(false)
+  const [swapError, setSwapError] = useState('')
+  const [swapMessage, setSwapMessage] = useState('')
+  const [marketRate, setMarketRate] = useState(null)
+  const [marketPrices, setMarketPrices] = useState([])
+  const [marketTimeframe, setMarketTimeframe] = useState('1m')
+  const [marketUpdatedAt, setMarketUpdatedAt] = useState(null)
+  const [marketChartOpen, setMarketChartOpen] = useState(false)
+
 
   const realWallets = wallets.filter(
     wallet => wallet.wallet_type === 'real' && wallet.status === 'active'
@@ -165,6 +336,210 @@ export default function FinancialWallet() {
     };
   }, [nativeWalletType]);
 
+  useEffect(() => {
+    let cancelled = false;
+    let timer = null;
+    let initialHistoryLoaded = false;
+
+    setMarketPrices([]);
+
+    async function refreshDrnMarket() {
+      try {
+        const period = initialHistoryLoaded ? 5 : 'all';
+        const [rateResponse, historyResponse] = await Promise.all([
+          getNativeTokenMarketRate(nativeWalletType),
+          getNativeTokenMarketHistory(nativeWalletType, period)
+        ]);
+
+        if (cancelled) return;
+
+        setMarketRate(
+          rateResponse.market || rateResponse.data?.market || null
+        );
+
+        const incoming =
+          historyResponse.prices || historyResponse.data?.prices || [];
+
+        if (period === 'all') initialHistoryLoaded = true;
+
+        setMarketPrices(previous => {
+          const merged = new Map();
+
+          for (const point of [...previous, ...incoming]) {
+            const key = point.id != null
+              ? `id:${point.id}`
+              : `${point.created_at ?? point.timestamp ?? point.time}|${point.price}`;
+            merged.set(key, point);
+          }
+
+          return [...merged.values()].sort((a, b) => {
+            const timeA = Date.parse(String(
+              a.created_at ?? a.createdAt ?? a.timestamp ?? a.time ?? ''
+            ).replace(' ', 'T')) || 0;
+            const timeB = Date.parse(String(
+              b.created_at ?? b.createdAt ?? b.timestamp ?? b.time ?? ''
+            ).replace(' ', 'T')) || 0;
+
+            return timeA - timeB || Number(a.id || 0) - Number(b.id || 0);
+          });
+        });
+
+        setMarketUpdatedAt(new Date());
+      } catch (err) {
+        if (!cancelled) console.error('DRN market refresh failed:', err);
+      } finally {
+        if (!cancelled) timer = setTimeout(refreshDrnMarket, 5000);
+      }
+    }
+
+    refreshDrnMarket();
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [nativeWalletType]);
+
+  const marketChartData = marketPrices
+    .map(point => {
+      const price = Number(point.price);
+      const rawTime = point.created_at ?? point.createdAt ??
+        point.timestamp ?? point.time ?? point.recorded_at;
+
+      let timestamp = typeof rawTime === 'number'
+        ? rawTime
+        : Date.parse(String(rawTime ?? '').replace(' ', 'T'));
+
+      if (typeof rawTime === 'number' && timestamp < 1e12) {
+        timestamp *= 1000;
+      }
+
+      if (!Number.isFinite(price) || price <= 0 ||
+          !Number.isFinite(timestamp)) return null;
+
+      return { price, timestamp };
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.timestamp - b.timestamp);
+
+  // Each timeframe aggregates the same complete historical price series.
+  const candleIntervalMs = ({
+    '1m': 60_000,
+    '5m': 300_000,
+    '15m': 900_000,
+    '1h': 3_600_000,
+    '4h': 14_400_000,
+    '1d': 86_400_000
+  })[marketTimeframe] || 60_000;
+
+  const candleBuckets = new Map();
+
+  for (const point of marketChartData) {
+    const bucketTime =
+      Math.floor(point.timestamp / candleIntervalMs) * candleIntervalMs;
+
+    let candle = candleBuckets.get(bucketTime);
+
+    if (!candle) {
+      candle = {
+        timestamp: bucketTime,
+        open: point.price,
+        high: point.price,
+        low: point.price,
+        close: point.price
+      };
+      candleBuckets.set(bucketTime, candle);
+    } else {
+      candle.high = Math.max(candle.high, point.price);
+      candle.low = Math.min(candle.low, point.price);
+      candle.close = point.price;
+    }
+  }
+
+  const marketCandles = [...candleBuckets.values()]
+    .sort((a, b) => a.timestamp - b.timestamp);
+
+  const marketValues = marketCandles.flatMap(c => [
+    c.open, c.high, c.low, c.close
+  ]);
+
+  const marketMin = marketValues.length ? Math.min(...marketValues) : 0;
+  const marketMax = marketValues.length ? Math.max(...marketValues) : 1;
+
+  const marketPadding = marketMax === marketMin
+    ? Math.max(Math.abs(marketMax) * 0.01, 0.00000001)
+    : (marketMax - marketMin) * 0.08;
+
+  const marketScaleMin = Math.max(0, marketMin - marketPadding);
+  const marketScaleMax = marketMax + marketPadding;
+  const marketScaleRange = marketScaleMax - marketScaleMin || 1;
+
+  const chartWidth = 1000;
+  const chartHeight = 520;
+  const chartLeft = 120;
+  const chartRight = 28;
+  const chartTop = 28;
+  const chartBottom = 82;
+
+  const plotWidth = chartWidth - chartLeft - chartRight;
+  const plotHeight = chartHeight - chartTop - chartBottom;
+
+  const firstMarketTime = marketCandles[0]?.timestamp ?? 0;
+  const lastMarketTime = marketCandles.length
+    ? marketCandles[marketCandles.length - 1].timestamp + candleIntervalMs
+    : firstMarketTime + candleIntervalMs;
+
+  const marketTimeRange = Math.max(
+    lastMarketTime - firstMarketTime,
+    candleIntervalMs
+  );
+
+  const priceToY = price =>
+    chartTop + ((marketScaleMax - price) / marketScaleRange) * plotHeight;
+
+  const candleWidth = Math.max(
+    4,
+    Math.min(22, (plotWidth / Math.max(marketCandles.length, 1)) * 0.68)
+  );
+
+  const marketCandlePoints = marketCandles.map(candle => {
+    const x = chartLeft +
+      ((candle.timestamp + candleIntervalMs / 2 - firstMarketTime) /
+        marketTimeRange) * plotWidth;
+
+    return {
+      ...candle,
+      x,
+      highY: priceToY(candle.high),
+      lowY: priceToY(candle.low),
+      openY: priceToY(candle.open),
+      closeY: priceToY(candle.close),
+      rising: candle.close >= candle.open
+    };
+  });
+
+  const marketYTicks = Array.from({ length: 6 }, (_, index) => ({
+    value: marketScaleMax - (index / 5) * marketScaleRange,
+    y: chartTop + (index / 5) * plotHeight
+  }));
+
+  const marketXTicks = Array.from({ length: 5 }, (_, index) => ({
+    timestamp: firstMarketTime + (marketTimeRange * index) / 4,
+    x: chartLeft + (index / 4) * plotWidth
+  }));
+
+  const formatMarketPrice = value => Number(value).toLocaleString('en-KE', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 8
+  });
+
+  const formatMarketTime = timestamp => new Date(timestamp).toLocaleTimeString('en-KE', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: marketTimeframe === '1m' ? '2-digit' : undefined,
+    hour12: false
+  });
+
   async function handleCreate(event) {
     event.preventDefault()
 
@@ -267,11 +642,212 @@ export default function FinancialWallet() {
     }
   }
 
+  const topUpDemoWallet = async () => {
+    if (
+      !selectedWallet ||
+      selectedWallet.wallet_type !== 'demo' ||
+      selectedWallet.currency !== 'KES' ||
+      selectedWallet.status !== 'active' ||
+      demoFunding
+    ) return
+
+    setDemoFunding(true)
+    setDemoFundMessage('')
+    setError('')
+
+    try {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ||
+        `${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+      const response = await fundDemoWallet(
+        selectedWallet.id,
+        idempotencyKey
+      )
+
+      await refresh()
+      setSelectedId(selectedWallet.id)
+
+      const txResponse = await getWalletTransactions(selectedWallet.id, 50)
+      setTransactions(
+        txResponse.transactions || txResponse.data?.transactions || []
+      )
+
+      setDemoFundMessage(
+        response.message || 'DEMO wallet funded with KES 1,000.'
+      )
+    } catch (err) {
+      setDemoFundMessage(err.message || 'Unable to fund DEMO wallet.')
+    } finally {
+      setDemoFunding(false)
+    }
+  }
+
   const money = (amount, currency = 'KES') =>
     `${currency} ${Number(amount || 0).toLocaleString('en-KE', {
       minimumFractionDigits: 2,
       maximumFractionDigits: 2
     })}`
+
+  const swapWallet = wallets.find(wallet =>
+    wallet.wallet_type === nativeWalletType &&
+    wallet.currency === 'KES' &&
+    wallet.status === 'active'
+  )
+
+  const swapPreview = (() => {
+    const raw = String(swapAmount).trim()
+    const decimals = swapSide === 'buy' ? 2 : 8
+
+    if (!/^\d{1,16}(\.\d+)?$/.test(raw)) return null
+
+    const [whole, fraction = ''] = raw.split('.')
+    if (fraction.length > decimals) return null
+
+    try {
+      const input = BigInt(whole) * (10n ** BigInt(decimals)) +
+        BigInt((fraction + '0'.repeat(decimals)).slice(0, decimals))
+
+      if (input <= 0n) return null
+
+      const kesReserve = BigInt(
+        String(nativeData?.market?.pool_kes_reserve || '0').replace('.', '').padEnd(2, '0')
+      )
+      const drnReserve = BigInt(
+        String(nativeData?.market?.pool_drn_reserve || '0').replace('.', '').padEnd(8, '0')
+      )
+
+      if (kesReserve <= 0n || drnReserve <= 0n) return null
+
+      const netInput = input * 9970n / 10000n
+      const fee = input - netInput
+
+      if (netInput <= 0n) return null
+
+      const output = swapSide === 'buy'
+        ? drnReserve * netInput / (kesReserve + netInput)
+        : kesReserve * netInput / (drnReserve + netInput)
+
+      if (output <= 0n) return null
+
+      const format = (value, places) => {
+        const scale = 10n ** BigInt(places)
+        return `${value / scale}.${String(value % scale).padStart(places, '0')}`
+      }
+
+      return {
+        output: format(output, swapSide === 'buy' ? 8 : 2),
+        outputCurrency: swapSide === 'buy' ? 'DRN' : 'KES',
+        fee: format(fee, decimals),
+        feeCurrency: swapSide === 'buy' ? 'KES' : 'DRN'
+      }
+    } catch {
+      return null
+    }
+  })()
+
+  async function handleSwap(event) {
+    event.preventDefault()
+
+    if (!swapWallet) {
+      setSwapError(`No active ${nativeWalletType.toUpperCase()} KES wallet is available.`)
+      return
+    }
+
+    const amount = Number(swapAmount)
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setSwapError('Enter a valid positive amount.')
+      return
+    }
+
+    if (!swapPreview) {
+      setSwapError('Enter a valid amount and check that the selected pool has liquidity.')
+      return
+    }
+
+    if (swapSide === 'buy' && amount > Number(swapWallet.balance || 0)) {
+      setSwapError('Insufficient KES wallet balance.')
+      return
+    }
+
+    if (
+      swapSide === 'sell' &&
+      amount > Number(nativeData?.wallet?.balance || 0)
+    ) {
+      setSwapError('Insufficient DRN wallet balance.')
+      return
+    }
+
+    setSwapLoading(true)
+    setSwapError('')
+    setSwapMessage('')
+
+    try {
+      const idempotencyKey =
+        globalThis.crypto?.randomUUID?.() ||
+        `${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+      const response = await swapNativeToken(
+        swapWallet.id,
+        swapSide,
+        swapAmount,
+        idempotencyKey
+      )
+
+      const trade = response.trade
+      if (!trade) {
+        throw new Error('The server returned no trade confirmation.')
+      }
+
+      setSwapMessage(
+        `${response.message}: ${Number(trade.kes_amount).toLocaleString('en-KE', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2
+        })} KES · ${Number(trade.drn_amount).toLocaleString('en-KE', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 8
+        })} DRN · Fee ${trade.fee_amount} ${trade.fee_currency}`
+      )
+      setSwapAmount('')
+
+      // The trade is committed. Refresh balances separately so a refresh
+      // failure cannot make a completed trade appear to have failed.
+      await refresh()
+
+      try {
+        const [walletResponse, transactionResponse] = await Promise.all([
+          getNativeWallet(nativeWalletType),
+          getNativeWalletTransactions(nativeWalletType, 1, 20)
+        ])
+
+        setNativeData({
+          wallet: walletResponse.wallet,
+          market: walletResponse.market,
+          supply: walletResponse.supply
+        })
+        setNativeTransactions(
+          transactionResponse.transactions ||
+          transactionResponse.data?.transactions || []
+        )
+
+        if (selectedId === swapWallet.id) {
+          const kesTransactions = await getWalletTransactions(swapWallet.id, 50)
+          setTransactions(
+            kesTransactions.transactions ||
+            kesTransactions.data?.transactions || []
+          )
+        }
+      } catch (refreshError) {
+        setNativeError(
+          `Trade completed, but balance refresh failed: ${refreshError.message}`
+        )
+      }
+    } catch (err) {
+      setSwapError(err.message || 'Unable to complete DRN/KES exchange.')
+    } finally {
+      setSwapLoading(false)
+    }
+  }
 
   return (
     <section style={{
@@ -328,6 +904,48 @@ export default function FinancialWallet() {
           </button>
         ))}
       </div>
+
+      {selectedWallet?.wallet_type === 'demo' &&
+       selectedWallet?.currency === 'KES' &&
+       selectedWallet?.status === 'active' && (
+        <section style={{
+          border: '1px solid rgba(50,160,130,.4)',
+          borderRadius: 14,
+          padding: 16,
+          margin: '18px 0',
+          background: 'rgba(45,145,125,.07)'
+        }}>
+          <div style={{ fontWeight: 800, marginBottom: 5 }}>
+            DEMO wallet funding
+          </div>
+          <div style={{ fontSize: 13, opacity: .75, marginBottom: 12 }}>
+            Add simulated KES 1,000 to your selected DEMO wallet.
+            This does not use real money or affect the REAL environment.
+          </div>
+          <button
+            type="button"
+            onClick={topUpDemoWallet}
+            disabled={demoFunding}
+            style={{
+              padding: '11px 18px',
+              border: 0,
+              borderRadius: 9,
+              background: '#218b70',
+              color: 'white',
+              fontWeight: 800,
+              cursor: demoFunding ? 'wait' : 'pointer',
+              opacity: demoFunding ? .65 : 1
+            }}
+          >
+            {demoFunding ? 'Funding DEMO wallet...' : 'Top up DEMO wallet · KES 1,000'}
+          </button>
+          {demoFundMessage && (
+            <p role="status" style={{ marginBottom: 0, fontSize: 13 }}>
+              {demoFundMessage}
+            </p>
+          )}
+        </section>
+      )}
 
       <section style={{
         border: '1px solid rgba(128,128,128,.3)',
@@ -427,6 +1045,422 @@ export default function FinancialWallet() {
               </div>
             </div>
           </>
+        )}
+
+
+        {!nativeLoading && nativeData && (
+          <>
+            {/* Compact live market panel */}
+            <section style={{
+              marginTop: 18,
+              padding: 15,
+              border: '1px solid rgba(128,128,128,.25)',
+              borderRadius: 12
+            }}>
+              <div style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 12
+              }}>
+                <div>
+                  <small style={{ opacity: .65 }}>DRN/KES LIVE MARKET</small>
+                  <div style={{ fontSize: 24, fontWeight: 800 }}>
+                    {marketRate?.priceKesPerDrn == null
+                      ? 'Waiting for market data'
+                      : `KSh ${Number(marketRate.priceKesPerDrn).toFixed(8)}`}
+                  </div>
+                  <small style={{ opacity: .6 }}>
+                    Pool-derived spot price · {nativeWalletType.toUpperCase()}
+                  </small>
+                  <div style={{ fontSize: 11, opacity: .6, marginTop: 4 }}>
+                    {marketUpdatedAt
+                      ? `Updated ${marketUpdatedAt.toLocaleTimeString()}`
+                      : 'Connecting…'}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setMarketChartOpen(true)}
+                  style={{
+                    padding: '12px 17px',
+                    borderRadius: 10,
+                    border: '1px solid rgba(45,145,125,.55)',
+                    background: 'rgba(45,145,125,.18)',
+                    color: 'inherit',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8
+                  }}
+                >
+                  <span aria-hidden="true">↗</span>
+                  Expand live chart
+                </button>
+              </div>
+            </section>
+
+            {/* Dedicated spacious live chart modal */}
+            {marketChartOpen && createPortal(
+              <div
+                role="presentation"
+                onClick={() => setMarketChartOpen(false)}
+                style={{
+                  position: 'fixed',
+                  inset: 0,
+                  width: '100vw',
+                  height: '100dvh',
+                  minHeight: '100vh',
+                  zIndex: 2147483647,
+                  background: 'rgba(0,0,0,.88)',
+                  overflowY: 'auto',
+                  overscrollBehavior: 'contain',
+                  display: 'flex',
+                  justifyContent: 'center',
+                  alignItems: 'center',
+                  padding: 4,
+                  isolation: 'isolate',
+                  boxSizing: 'border-box'
+                }}
+              >
+                <section
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="DRN KES live candlestick chart"
+                  onClick={event => event.stopPropagation()}
+                  style={{
+                    position: 'relative',
+                    display: 'block',
+                    flex: '1 1 auto',
+                    width: '100%',
+                    maxWidth: 1500,
+                    height: '96dvh',
+                    maxHeight: '96dvh',
+                    minHeight: 0,
+                    overflow: 'hidden',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    background: '#111923',
+                    color: '#f8fafc',
+                    border: '1px solid rgba(148,163,184,.28)',
+                    borderRadius: 12,
+                    padding: '8px clamp(8px, 1.5vw, 18px)',
+                    boxSizing: 'border-box',
+                    boxShadow: '0 20px 80px rgba(0,0,0,.5)'
+                  }}
+                >
+                  <div style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    flexWrap: 'nowrap',
+                    marginBottom: 5,
+                    flexShrink: 0
+                  }}>
+                    <div>
+                      <small style={{ opacity: .65, fontSize: 10 }}>
+                        LIVE · {nativeWalletType.toUpperCase()}
+                      </small>
+                      <h2 style={{ margin: '1px 0', fontSize: 17 }}>
+                        DRN / KES
+                      </h2>
+                      <div style={{ fontSize: 19, fontWeight: 800, lineHeight: 1.2 }}>
+                        {marketRate?.priceKesPerDrn == null
+                          ? 'Waiting for market data'
+                          : `KSh ${Number(marketRate.priceKesPerDrn).toFixed(8)}`}
+                      </div>
+                      <small style={{ opacity: .6, fontSize: 10 }}>
+                        {marketUpdatedAt
+                          ? `Updated ${marketUpdatedAt.toLocaleTimeString()}`
+                          : 'Connecting…'}
+                      </small>
+                    </div>
+
+                    <button
+                      type="button"
+                      aria-label="Close live chart"
+                      onClick={() => setMarketChartOpen(false)}
+                      style={{
+                        width: 34,
+                        height: 34,
+                        flexShrink: 0,
+                        borderRadius: 9,
+                        border: '1px solid rgba(128,128,128,.35)',
+                        background: 'rgba(128,128,128,.12)',
+                        color: 'inherit',
+                        fontSize: 21,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+
+                  <div style={{
+                    borderTop: '1px solid rgba(128,128,128,.18)',
+                    paddingTop: 5,
+                    flex: '1 1 auto',
+                    minHeight: 0,
+                    display: 'flex',
+                    flexDirection: 'column'
+                  }}>
+                    
+                    <div style={{
+                      width: '100%',
+                      marginTop: 12,
+                      background: '#0b1220',
+                      borderRadius: 12,
+                      overflow: 'hidden'
+                    }}>
+                      <DrnTradingChart
+                        candles={marketCandles}
+                        timeframe={marketTimeframe}
+                        formatPrice={formatMarketPrice}
+                      />
+                    </div>
+
+                    <div style={{
+                      display: 'flex',
+                      gap: 4,
+                      flexWrap: 'nowrap',
+                      justifyContent: 'center',
+                      margin: '5px 0 2px',
+                      flexShrink: 0
+                    }}>
+                      {[
+                        { value: '1m', label: '1 MIN' },
+                        { value: '5m', label: '5 MIN' },
+                        { value: '15m', label: '15 MIN' },
+                        { value: '1h', label: '1 HR' },
+                        { value: '4h', label: '4 HR' },
+                        { value: '1d', label: '1 DAY' }
+                      ].map(option => (
+                        <button
+                          key={option.value}
+                          type="button"
+                          aria-pressed={marketTimeframe === option.value}
+                          onClick={() => setMarketTimeframe(option.value)}
+                          style={{
+                            padding: '6px 9px',
+                            minWidth: 0,
+                            borderRadius: 6,
+                            fontSize: 10,
+                            lineHeight: 1.1,
+                            whiteSpace: 'nowrap',
+                            border: '1px solid rgba(128,128,128,.3)',
+                            background: marketTimeframe === option.value
+                              ? 'rgba(45,145,125,.3)'
+                              : 'rgba(255,255,255,.05)',
+                            color: 'inherit',
+                            fontWeight: marketTimeframe === option.value ? 800 : 500,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          {option.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {marketCandles.length > 0 && (() => {
+                      const latest = marketCandles[marketCandles.length - 1];
+
+                      return (
+                        <div style={{
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          gap: '10px 20px',
+                          padding: '5px 8px',
+                          marginTop: 3,
+                          background: 'rgba(255,255,255,.045)',
+                          borderRadius: 7,
+                          fontSize: 10
+                        }}>
+                          <strong>Latest candle</strong>
+                          <span>O: {formatMarketPrice(latest.open)}</span>
+                          <span style={{ color: '#4ade80' }}>
+                            H: {formatMarketPrice(latest.high)}
+                          </span>
+                          <span style={{ color: '#f87171' }}>
+                            L: {formatMarketPrice(latest.low)}
+                          </span>
+                          <span>C: {formatMarketPrice(latest.close)}</span>
+                        </div>
+                      );
+                    })()}
+
+                    <div style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                      fontSize: 11,
+                      opacity: .7,
+                      marginTop: 10
+                    }}>
+                      <span>
+                        {marketCandlePoints.length.toLocaleString()} candles · {marketChartData.length.toLocaleString()} snapshots
+                      </span>
+                      <span>Hover over a candle to inspect OHLC values</span>
+                    </div>
+
+                    <small style={{
+                      display: 'block',
+                      marginTop: 12,
+                      opacity: .65
+                    }}>
+                      Price changes when real DRN/KES trades move pool reserves.
+                      The 0.30% swap fee is applied separately to each trade.
+                    </small>
+
+                  </div>
+                </section>
+              </div>,
+              document.body
+            )}
+          </>
+        )}
+
+        {!nativeLoading && nativeData && (
+          <form
+            onSubmit={handleSwap}
+            style={{
+              marginTop: 20,
+              padding: 16,
+              border: '1px solid rgba(128,128,128,.25)',
+              borderRadius: 12
+            }}
+          >
+            <h4 style={{ margin: '0 0 12px' }}>DRN / KES Exchange</h4>
+
+            <div style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
+              gap: 10
+            }}>
+              <label>
+                <small style={{ display: 'block', marginBottom: 5 }}>Trade</small>
+                <select
+                  value={swapSide}
+                  onChange={event => {
+                    setSwapSide(event.target.value)
+                    setSwapError('')
+                    setSwapMessage('')
+                  }}
+                  style={{ width: '100%', padding: 11, borderRadius: 8 }}
+                >
+                  <option value="buy">Buy DRN</option>
+                  <option value="sell">Sell DRN</option>
+                </select>
+              </label>
+
+              <label>
+                <small style={{ display: 'block', marginBottom: 5 }}>
+                  Amount ({swapSide === 'buy' ? 'KES' : 'DRN'})
+                </small>
+                <input
+                  type="number"
+                  min={swapSide === 'buy' ? '0.01' : '0.00000001'}
+                  step={swapSide === 'buy' ? '0.01' : '0.00000001'}
+                  value={swapAmount}
+                  onChange={event => {
+                    setSwapAmount(event.target.value)
+                    setSwapError('')
+                    setSwapMessage('')
+                  }}
+                  placeholder="Enter amount"
+                  required
+                  style={{
+                    width: '100%',
+                    boxSizing: 'border-box',
+                    padding: 11,
+                    borderRadius: 8
+                  }}
+                />
+              </label>
+            </div>
+
+            <div style={{
+              marginTop: 12,
+              padding: 12,
+              borderRadius: 8,
+              background: 'rgba(128,128,128,.08)',
+              fontSize: 13
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                <span>Pay</span>
+                <strong>
+                  {swapAmount || '0'} {swapSide === 'buy' ? 'KES' : 'DRN'}
+                </strong>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginTop: 7 }}>
+                <span>Estimated receive</span>
+                <strong>
+                  {swapPreview
+                    ? `${Number(swapPreview.output).toLocaleString('en-KE', {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: swapSide === 'buy' ? 8 : 2
+                      })} ${swapPreview.outputCurrency}`
+                    : '—'}
+                </strong>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginTop: 7 }}>
+                <span>Swap fee (0.30%)</span>
+                <strong>
+                  {swapPreview
+                    ? `${swapPreview.fee} ${swapPreview.feeCurrency}`
+                    : '—'}
+                </strong>
+              </div>
+              <small style={{ display: 'block', opacity: .65, marginTop: 8 }}>
+                Estimate uses current pool reserves. Final execution is calculated atomically by the server; price impact can change with other trades.
+              </small>
+            </div>
+
+            <small style={{ display: 'block', marginTop: 10, opacity: .7 }}>
+              {swapWallet
+                ? `KES wallet: ${swapWallet.wallet_name} · ${money(swapWallet.balance)}`
+                : `No active ${nativeWalletType.toUpperCase()} KES wallet available.`}
+            </small>
+
+            {swapError && (
+              <p role="alert" style={{ color: '#e66', fontSize: 13 }}>
+                {swapError}
+              </p>
+            )}
+
+            {swapMessage && (
+              <p role="status" style={{ color: '#218b79', fontSize: 13 }}>
+                {swapMessage}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={swapLoading || !swapWallet || !swapPreview}
+              style={{
+                width: '100%',
+                marginTop: 12,
+                padding: 12,
+                border: 0,
+                borderRadius: 9,
+                background: swapSide === 'buy' ? '#218b79' : '#b77935',
+                color: 'white',
+                fontWeight: 700,
+                cursor: swapLoading || !swapWallet || !swapPreview
+                  ? 'not-allowed'
+                  : 'pointer',
+                opacity: swapLoading || !swapWallet || !swapPreview ? .6 : 1
+              }}
+            >
+              {swapLoading
+                ? 'Processing exchange...'
+                : swapSide === 'buy' ? 'Buy DRN' : 'Sell DRN'}
+            </button>
+          </form>
         )}
 
         {!nativeLoading && !nativeError && nativeTransactions.length === 0 && (

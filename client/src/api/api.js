@@ -169,6 +169,16 @@ export function depositRealWallet(walletId, amount, idempotencyKey) {
   })
 }
 
+export function fundDemoWallet(walletId, idempotencyKey) {
+  return apiRequest('/api/wallet/demo/top-up', {
+    method: 'POST',
+    body: JSON.stringify({
+      wallet_id: walletId,
+      idempotency_key: idempotencyKey
+    })
+  })
+}
+
 export function transferWallet(fromWalletId, toWalletId, amount, idempotencyKey) {
   return apiRequest('/api/wallet/transfer', {
     method: 'POST',
@@ -209,6 +219,35 @@ export function getNativeWalletTransactions(
     limit: String(limit)
   })
   return apiRequest(`/api/wallet/native/transactions?${params.toString()}`)
+}
+
+export function getNativeTokenMarketRate(walletType = 'demo') {
+  const params = new URLSearchParams({ wallet_type: walletType })
+  return apiRequest(`/api/wallet/native/market-rate?${params.toString()}`)
+}
+
+export function getNativeTokenMarketHistory(walletType = 'demo', period = 'all') {
+  const params = new URLSearchParams({ wallet_type: walletType })
+
+  if (typeof period === 'number' || /^\\d+$/.test(String(period))) {
+    params.set('minutes', String(period))
+  } else {
+    params.set('range', String(period))
+  }
+
+  return apiRequest(`/api/wallet/native/market-history?${params.toString()}`)
+}
+
+export function swapNativeToken(walletId, side, amount, idempotencyKey) {
+  return apiRequest('/api/wallet/native/swap', {
+    method: 'POST',
+    body: JSON.stringify({
+      wallet_id: walletId,
+      side,
+      amount,
+      idempotency_key: idempotencyKey
+    })
+  })
 }
 
 // PEANUT CREDITS
@@ -265,10 +304,10 @@ export function recordMergeEvent(sessionId, eventId, mergedTile) {
   })
 }
 
-export function recordMoveEvent(sessionId, eventId, mergeCount) {
+export function recordMoveEvent(sessionId, eventId, mergeCount, mergedTiles = []) {
   return apiRequest('/api/credits/game/move-events', {
     method: 'POST',
-    body: JSON.stringify({ sessionId, eventId, mergeCount })
+    body: JSON.stringify({ sessionId, eventId, mergeCount, mergedTiles })
   })
 }
 

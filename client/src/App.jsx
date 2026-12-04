@@ -960,7 +960,8 @@ useEffect(() => {
 
       const moveEvent = {
         eventId: globalThis.crypto.randomUUID(),
-        mergeCount: result.mergedTiles.length
+        mergeCount: result.mergedTiles.length,
+        mergedTiles: result.mergedTiles
       }
 
       const queuedSave = stateQueueRef.current
@@ -980,7 +981,8 @@ useEffect(() => {
           await recordMoveEvent(
             session.sessionId,
             moveEvent.eventId,
-            moveEvent.mergeCount
+            moveEvent.mergeCount,
+            moveEvent.mergedTiles
           )
 
           // Record actual merges sequentially after the matching board save.

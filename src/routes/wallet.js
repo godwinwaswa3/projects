@@ -1,3 +1,7 @@
+const {
+  recordNativeTokenMarketPrice,
+  getNativeTokenMarketRate
+} = require('../services/native-token-market');
 const express = require('express');
 const { v4: uuidv4 } = require('uuid');
 const pool = require('../db');
@@ -167,6 +171,129 @@ function centsToMoney(cents) {
 
 // SIMULATED REAL-WALLET DEPOSIT
 // This does not initiate or verify an actual M-Pesa payment.
+
+// DEMO wallet faucet: simulated funds only; never touches REAL treasury.
+router.post('/demo/top-up', async (req, res) => {
+  const walletId = String(req.body?.wallet_id || '').trim();
+  const idempotencyKey = String(req.body?.idempotency_key || '').trim();
+
+  if (!walletId || !idempotencyKey || idempotencyKey.length > 80) {
+    return res.status(400).json({
+      success: false,
+      message: 'Wallet ID and valid idempotency key are required'
+    });
+  }
+
+  const amountCents = 100000n; // KES 1,000.00
+  const referenceId = `demo_faucet:${idempotencyKey}`;
+  const connection = await pool.getConnection();
+  let transactionStarted = false;
+
+  try {
+    await connection.beginTransaction();
+    transactionStarted = true;
+
+    const [walletRows] = await connection.execute(
+      `SELECT id, player_id, wallet_type, balance, currency, status
+         FROM player_wallets
+        WHERE id = ? AND player_id = ?
+        FOR UPDATE`,
+      [walletId, req.playerId]
+    );
+
+    if (!walletRows.length ||
+        walletRows[0].wallet_type !== 'demo' ||
+        walletRows[0].currency !== 'KES' ||
+        walletRows[0].status !== 'active') {
+      await connection.rollback();
+      transactionStarted = false;
+      return res.status(404).json({
+        success: false,
+        message: 'Active DEMO KES wallet not found'
+      });
+    }
+
+    const [existing] = await connection.execute(
+      `SELECT id FROM wallet_transactions
+        WHERE transaction_type = 'deposit'
+          AND reference_id = ?
+        LIMIT 1`,
+      [referenceId]
+    );
+
+    if (existing.length) {
+      await connection.rollback();
+      transactionStarted = false;
+      return res.status(409).json({
+        success: false,
+        message: 'This DEMO top-up has already been processed'
+      });
+    }
+
+    const wallet = walletRows[0];
+    const balanceBefore = moneyToCents(wallet.balance);
+    if (balanceBefore === null) {
+      throw new Error('Invalid DEMO wallet balance');
+    }
+
+    const balanceAfter = balanceBefore + amountCents;
+
+    await connection.execute(
+      `UPDATE player_wallets
+          SET balance = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND player_id = ? AND wallet_type = 'demo'`,
+      [centsToMoney(balanceAfter), walletId, req.playerId]
+    );
+
+    await connection.execute(
+      `INSERT INTO wallet_transactions
+         (id, wallet_id, transaction_type, amount,
+          balance_before, balance_after, reference_id,
+          description, status)
+       VALUES (?, ?, 'deposit', ?, ?, ?, ?, ?, 'completed')`,
+      [
+        uuidv4(),
+        walletId,
+        centsToMoney(amountCents),
+        centsToMoney(balanceBefore),
+        centsToMoney(balanceAfter),
+        referenceId,
+        'SIMULATED DEMO faucet top-up - no real funds involved'
+      ]
+    );
+
+    await connection.commit();
+    transactionStarted = false;
+
+    return res.status(200).json({
+      success: true,
+      simulated: true,
+      message: 'KES 1,000 DEMO funds credited successfully',
+      wallet_id: walletId,
+      amount: centsToMoney(amountCents),
+      balance: centsToMoney(balanceAfter),
+      currency: wallet.currency
+    });
+  } catch (err) {
+    if (transactionStarted) await connection.rollback();
+    console.error('DEMO wallet faucet error:', err);
+
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({
+        success: false,
+        message: 'This DEMO top-up has already been processed'
+      });
+    }
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to fund DEMO wallet'
+    });
+  } finally {
+    connection.release();
+  }
+});
+
 router.post('/deposit', async (req, res) => {
   const walletId = String(req.body?.wallet_id || '').trim();
   const amountCents = moneyToCents(req.body?.amount);
@@ -627,6 +754,366 @@ router.get('/native', async (req, res) => {
   }
 });
 
+
+// Atomic DRN/KES constant-product market swap.
+// Buy amount is KES; sell amount is DRN. Fee: 0.30%.
+router.post('/native/swap', async (req, res) => {
+  const side = String(req.body?.side || '').toLowerCase();
+  const walletId = String(req.body?.wallet_id || '').trim();
+  const idempotencyKey = String(req.body?.idempotency_key || '').trim();
+
+  const parseUnits = (value, decimals) => {
+    const text = String(value ?? '').trim();
+    const pattern = decimals === 2
+      ? /^\d{1,16}(\.\d{1,2})?$/
+      : /^\d{1,16}(\.\d{1,8})?$/;
+
+    if (!pattern.test(text)) return null;
+
+    const [whole, fraction = ''] = text.split('.');
+    return BigInt(whole) * (10n ** BigInt(decimals)) +
+      BigInt((fraction + '0'.repeat(decimals)).slice(0, decimals));
+  };
+
+  const formatUnits = (value, decimals) => {
+    const scale = 10n ** BigInt(decimals);
+    return `${value / scale}.${String(value % scale).padStart(decimals, '0')}`;
+  };
+
+  const formatPrice = (kesCents, drnAtoms) => {
+    if (kesCents <= 0n || drnAtoms <= 0n) return null;
+    const scaled = (kesCents * 1000000n * 10000000000n) / drnAtoms;
+    return `${scaled / 10000000000n}.${String(scaled % 10000000000n).padStart(10, '0')}`;
+  };
+
+  if (!['buy', 'sell'].includes(side)) {
+    return res.status(400).json({
+      success: false, message: "side must be 'buy' or 'sell'"
+    });
+  }
+
+  if (!walletId || !idempotencyKey || idempotencyKey.length > 80) {
+    return res.status(400).json({
+      success: false,
+      message: 'A wallet_id and unique idempotency_key (maximum 80 characters) are required'
+    });
+  }
+
+  const input = parseUnits(req.body?.amount, side === 'buy' ? 2 : 8);
+
+  if (input === null || input <= 0n) {
+    return res.status(400).json({
+      success: false,
+      message: side === 'buy'
+        ? 'Enter a valid positive KES amount with up to 2 decimal places'
+        : 'Enter a valid positive DRN amount with up to 8 decimal places'
+    });
+  }
+
+  const referenceId = `drn_swap:${idempotencyKey}`;
+  const connection = await pool.getConnection();
+  let transactionStarted = false;
+
+  const fail = (status, message) => {
+    const error = new Error(message);
+    error.status = status;
+    throw error;
+  };
+
+  try {
+    await connection.beginTransaction();
+    transactionStarted = true;
+
+    // Resolve the pool type from the player's own KES wallet.
+    const [identityRows] = await connection.execute(
+      `SELECT wallet_type
+       FROM player_wallets
+       WHERE id = ? AND player_id = ? AND currency = 'KES'
+       LIMIT 1`,
+      [walletId, req.playerId]
+    );
+
+    if (!identityRows.length) {
+      fail(404, 'KES wallet not found');
+    }
+
+    const walletType = identityRows[0].wallet_type;
+
+    if (!['demo', 'real'].includes(walletType)) {
+      fail(400, 'Invalid wallet type');
+    }
+
+    // Lock order: market pool, KES wallet, then native DRN wallet.
+    const [poolRows] = await connection.execute(
+      `SELECT kes_reserve, drn_reserve
+       FROM network_liquidity_pools
+       WHERE wallet_type = ? AND quote_currency = 'KES'
+       FOR UPDATE`,
+      [walletType]
+    );
+
+    if (!poolRows.length) {
+      fail(409, 'The DRN/KES market pool is not configured');
+    }
+
+    const [walletRows] = await connection.execute(
+      `SELECT id, wallet_type, balance, currency, status
+       FROM player_wallets
+       WHERE id = ? AND player_id = ?
+       FOR UPDATE`,
+      [walletId, req.playerId]
+    );
+
+    if (!walletRows.length ||
+        walletRows[0].wallet_type !== walletType ||
+        walletRows[0].currency !== 'KES' ||
+        walletRows[0].status !== 'active') {
+      fail(404, 'Active KES wallet not found');
+    }
+
+    const [existing] = await connection.execute(
+      `SELECT id
+       FROM network_liquidity_transactions
+       WHERE wallet_type = ? AND reference_id = ?
+       LIMIT 1`,
+      [walletType, referenceId]
+    );
+
+    if (existing.length) {
+      fail(409, 'This exchange request has already been processed');
+    }
+
+    await connection.execute(
+      `INSERT IGNORE INTO native_token_wallets
+        (id, player_id, wallet_type, balance)
+       VALUES (?, ?, ?, 0)`,
+      [uuidv4(), req.playerId, walletType]
+    );
+
+    const [nativeRows] = await connection.execute(
+      `SELECT id, balance
+       FROM native_token_wallets
+       WHERE player_id = ? AND wallet_type = ?
+       FOR UPDATE`,
+      [req.playerId, walletType]
+    );
+
+    if (!nativeRows.length) {
+      throw new Error('Could not initialize native DRN wallet');
+    }
+
+    const kesBefore = parseUnits(poolRows[0].kes_reserve, 2);
+    const drnBefore = parseUnits(poolRows[0].drn_reserve, 8);
+    const kesWalletBefore = parseUnits(walletRows[0].balance, 2);
+    const drnWalletBefore = parseUnits(nativeRows[0].balance, 8);
+
+    if ([kesBefore, drnBefore, kesWalletBefore, drnWalletBefore].some(v => v === null)) {
+      throw new Error('Invalid wallet or market reserve precision');
+    }
+
+    if (kesBefore <= 0n || drnBefore <= 0n) {
+      fail(409, 'The selected DRN/KES pool has no usable liquidity');
+    }
+
+    const feeBps = 30n;
+    const feeDenominator = 10000n;
+
+    let kesAfter = kesBefore;
+    let drnAfter = drnBefore;
+    let kesWalletAfter = kesWalletBefore;
+    let drnWalletAfter = drnWalletBefore;
+    let kesAmount = 0n;
+    let drnAmount = 0n;
+    let feeAmount = 0n;
+    let feeCurrency = '';
+
+    if (side === 'buy') {
+      kesAmount = input;
+
+      if (kesWalletBefore < kesAmount) {
+        fail(400, 'Insufficient KES wallet balance');
+      }
+
+      const netKes = (kesAmount * (feeDenominator - feeBps)) / feeDenominator;
+      feeAmount = kesAmount - netKes;
+
+      drnAmount = (drnBefore * netKes) / (kesBefore + netKes);
+
+      if (drnAmount <= 0n || drnAmount >= drnBefore) {
+        fail(400, 'Buy amount is too small or exceeds available DRN liquidity');
+      }
+
+      kesAfter = kesBefore + kesAmount;
+      drnAfter = drnBefore - drnAmount;
+      kesWalletAfter = kesWalletBefore - kesAmount;
+      drnWalletAfter = drnWalletBefore + drnAmount;
+      feeCurrency = 'KES';
+    } else {
+      drnAmount = input;
+
+      if (drnWalletBefore < drnAmount) {
+        fail(400, 'Insufficient DRN wallet balance');
+      }
+
+      const netDrn = (drnAmount * (feeDenominator - feeBps)) / feeDenominator;
+      feeAmount = drnAmount - netDrn;
+
+      kesAmount = (kesBefore * netDrn) / (drnBefore + netDrn);
+
+      if (kesAmount <= 0n || kesAmount >= kesBefore) {
+        fail(400, 'Sell amount is too small or exceeds available KES liquidity');
+      }
+
+      kesAfter = kesBefore - kesAmount;
+      drnAfter = drnBefore + drnAmount;
+      kesWalletAfter = kesWalletBefore + kesAmount;
+      drnWalletAfter = drnWalletBefore - drnAmount;
+      feeCurrency = 'DRN';
+    }
+
+    const kesAmountText = formatUnits(kesAmount, 2);
+    const drnAmountText = formatUnits(drnAmount, 8);
+    const feeText = formatUnits(feeAmount, feeCurrency === 'KES' ? 2 : 8);
+
+    await connection.execute(
+      `UPDATE network_liquidity_pools
+       SET kes_reserve = ?, drn_reserve = ?
+       WHERE wallet_type = ? AND quote_currency = 'KES'`,
+      [
+        formatUnits(kesAfter, 2),
+        formatUnits(drnAfter, 8),
+        walletType
+      ]
+    );
+
+    await recordNativeTokenMarketPrice(
+      connection,
+      walletType,
+      side === 'buy' ? 'pool_buy' : 'pool_sell'
+    );
+
+    await connection.execute(
+      `UPDATE player_wallets
+       SET balance = ?
+       WHERE id = ? AND player_id = ?`,
+      [formatUnits(kesWalletAfter, 2), walletId, req.playerId]
+    );
+
+    await connection.execute(
+      `UPDATE native_token_wallets
+       SET balance = ?
+       WHERE id = ?`,
+      [formatUnits(drnWalletAfter, 8), nativeRows[0].id]
+    );
+
+    await connection.execute(
+      `INSERT INTO wallet_transactions
+        (id, wallet_id, transaction_type, amount,
+         balance_before, balance_after, reference_id,
+         description, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'completed')`,
+      [
+        uuidv4(),
+        walletId,
+        side === 'buy' ? 'pool_buy' : 'pool_sell',
+        kesAmountText,
+        formatUnits(kesWalletBefore, 2),
+        formatUnits(kesWalletAfter, 2),
+        referenceId,
+        side === 'buy' ? 'KES spent buying DRN' : 'KES received selling DRN'
+      ]
+    );
+
+    await connection.execute(
+      `INSERT INTO native_token_transactions
+        (id, player_id, wallet_type, entry_type, amount,
+         balance_before, balance_after, reference_id, description)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        uuidv4(),
+        req.playerId,
+        walletType,
+        side === 'buy' ? 'pool_buy' : 'pool_sell',
+        drnAmountText,
+        formatUnits(drnWalletBefore, 8),
+        formatUnits(drnWalletAfter, 8),
+        referenceId,
+        side === 'buy' ? 'DRN purchased from market pool' : 'DRN sold to market pool'
+      ]
+    );
+
+    await connection.execute(
+      `INSERT INTO network_liquidity_transactions
+        (id, wallet_type, quote_currency, entry_type,
+         kes_amount, drn_amount, kes_before, kes_after,
+         drn_before, drn_after, reference_id, description)
+       VALUES (?, ?, 'KES', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        uuidv4(),
+        walletType,
+        side === 'buy' ? 'pool_buy' : 'pool_sell',
+        kesAmountText,
+        drnAmountText,
+        formatUnits(kesBefore, 2),
+        formatUnits(kesAfter, 2),
+        formatUnits(drnBefore, 8),
+        formatUnits(drnAfter, 8),
+        referenceId,
+        `DRN/KES ${side}; 0.30% swap fee`
+      ]
+    );
+
+    await connection.commit();
+    transactionStarted = false;
+
+    return res.json({
+      success: true,
+      message: `DRN ${side} completed`,
+      trade: {
+        reference_id: referenceId,
+        side,
+        wallet_type: walletType,
+        kes_amount: kesAmountText,
+        drn_amount: drnAmountText,
+        fee_amount: feeText,
+        fee_currency: feeCurrency,
+        fee_percent: '0.30',
+        kes_wallet_balance: formatUnits(kesWalletAfter, 2),
+        drn_wallet_balance: formatUnits(drnWalletAfter, 8),
+        pool_kes_reserve: formatUnits(kesAfter, 2),
+        pool_drn_reserve: formatUnits(drnAfter, 8),
+        spot_price_kes: formatPrice(kesAfter, drnAfter)
+      }
+    });
+  } catch (err) {
+    if (transactionStarted) {
+      await connection.rollback();
+    }
+
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({
+        success: false,
+        message: 'This exchange request has already been processed'
+      });
+    }
+
+    if (err.status) {
+      return res.status(err.status).json({
+        success: false,
+        message: err.message
+      });
+    }
+
+    console.error('DRN/KES swap error:', err);
+    return res.status(500).json({
+      success: false,
+      message: 'Could not complete DRN/KES exchange'
+    });
+  } finally {
+    connection.release();
+  }
+});
+
 router.get('/native/transactions', async (req, res) => {
   const walletType = String(req.query.wallet_type || 'demo').toLowerCase();
 
@@ -662,6 +1149,91 @@ router.get('/native/transactions', async (req, res) => {
   } catch (err) {
     console.error('Native wallet transaction history error:', err);
     return res.status(500).json({ success: false, message: 'Could not retrieve native-token transactions' });
+  }
+});
+
+
+router.get('/native/market-rate', async (req, res) => {
+  try {
+    const walletType = String(req.query.wallet_type || 'demo').toLowerCase();
+
+    if (!['demo', 'real'].includes(walletType)) {
+      return res.status(400).json({
+        success: false,
+        message: 'wallet_type must be demo or real'
+      });
+    }
+
+    const market = await getNativeTokenMarketRate(pool, walletType);
+    return res.json({ success: true, market });
+  } catch (err) {
+    console.error('DRN market rate error:', err);
+    return res.status(500).json({
+      success: false,
+      message: 'Could not retrieve market rate'
+    });
+  }
+});
+
+router.get('/native/market-history', async (req, res) => {
+  try {
+    const walletType = String(req.query.wallet_type || 'demo').toLowerCase();
+    const minutes = String(req.query.minutes || '60');
+    const range = String(req.query.range || '').toLowerCase();
+
+    if (!['demo', 'real'].includes(walletType)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid wallet type'
+      });
+    }
+
+    const rangeFilters = {
+      '1h': 'created_at >= NOW() - INTERVAL 1 HOUR',
+      '24h': 'created_at >= NOW() - INTERVAL 24 HOUR',
+      '7d': 'created_at >= NOW() - INTERVAL 7 DAY',
+      '30d': 'created_at >= NOW() - INTERVAL 30 DAY',
+      'all': '1 = 1'
+    };
+
+    const legacyMinutes = ['1', '3', '5', '15', '30', '60'];
+    const timeFilter = range
+      ? rangeFilters[range]
+      : legacyMinutes.includes(minutes)
+        ? `created_at >= NOW() - INTERVAL ${Number(minutes)} MINUTE`
+        : null;
+
+    if (!timeFilter) {
+      return res.status(400).json({
+        success: false,
+        message: 'range must be 1h, 24h, 7d, 30d, or all'
+      });
+    }
+
+    const [prices] = await pool.execute(
+      `SELECT id, price_kes_per_drn AS price,
+              kes_reserve, drn_reserve, event_type, created_at
+       FROM native_token_market_prices
+       WHERE wallet_type = ?
+         AND ${timeFilter}
+       ORDER BY created_at ASC, id ASC`,
+      [walletType]
+    );
+
+    return res.json({
+      success: true,
+      symbol: 'DRN/KES',
+      wallet_type: walletType,
+      range: range || `${minutes}m`,
+      minutes: range ? null : Number(minutes),
+      prices
+    });
+  } catch (err) {
+    console.error('DRN market history error:', err);
+    return res.status(500).json({
+      success: false,
+      message: 'Could not retrieve market history'
+    });
   }
 });
 
