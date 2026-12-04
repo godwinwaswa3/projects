@@ -200,15 +200,38 @@ async function calculatePeriodProof(conn, data) {
   const riskPercent = Math.min(100, Math.max(1, Number(maxRate) || 12));
   const nonce = Number(periodIndex);
 
-  // Bind the market shock to the committed seed, session, period,
-  // gameplay events and selected risk cap.
+  const [previousRows] = await conn.execute(
+    `SELECT smoothing_factor FROM provably_fair_periods
+      WHERE game_session_id = ? AND period_index < ?
+      ORDER BY period_index DESC LIMIT 1`,
+    [gameSessionId, periodIndex]
+  );
+
+  const baseVolatility = Math.min(0.8, Math.max(0.05,
+    Number(smoothFactor) || 0.3
+  ));
+
+  const previousSmoothingFactor = previousRows.length
+    ? Math.min(0.8, Math.max(0.05,
+        Number(previousRows[0].smoothing_factor) || baseVolatility
+      ))
+    : baseVolatility;
+
+  const playerPosition = String(fairness.trading_position || '').toLowerCase();
+  if (!['odd', 'even'].includes(playerPosition)) {
+    throw new Error('Invalid trading position in fairness commitment.');
+  }
+
   const message = [
     fairness.client_seed,
     gameSessionId,
     String(nonce),
     eventDigest,
     String(riskPercent),
-    'drissnow-market-volatility-v1'
+    baseVolatility.toFixed(6),
+    previousSmoothingFactor.toFixed(6),
+    playerPosition,
+    'drissnow-market-position-aligned-v3'
   ].join(':');
 
   const hmac = crypto.createHmac('sha256', Buffer.from(serverSeed, 'hex'))
@@ -223,21 +246,33 @@ async function calculatePeriodProof(conn, data) {
   const normalShock = Math.sqrt(-2 * Math.log(u1))
     * Math.cos(2 * Math.PI * u2);
 
-  // The configured smooth factor is retained as the baseline
-  // volatility setting for compatibility with existing callers.
-  const baseVolatility = Math.min(0.8, Math.max(0.05,
-    Number(smoothFactor) || 0.3));
-
-  // Activity affects movement size only. It never determines direction.
   const activity = Math.min(1, moveCount / 8);
 
   const activityVolatility = Math.min(1, Math.max(0.05,
-    0.35
-    + activity * 0.65
+    0.35 + activity * 0.65
     + mergeEfficiency * 0.25
     + quality * 0.15
     + collatzIntensity * 0.15
   ));
+
+  const performanceScore = Math.min(1, Math.max(0,
+    mergeEfficiency * 0.45
+    + quality * 0.30
+    + collatzIntensity * 0.25
+  ));
+
+  const targetSmoothingFactor = Math.min(0.8, Math.max(0.05,
+    baseVolatility * (0.5 + performanceScore * 1.5)
+  ));
+
+  // Adaptive response: 35% toward the gameplay target per active period.
+  // Inactive periods preserve the previous value.
+  const smoothingFactor = moveCount === 0
+    ? previousSmoothingFactor
+    : Math.min(0.8, Math.max(0.05,
+        previousSmoothingFactor
+        + 0.35 * (targetSmoothingFactor - previousSmoothingFactor)
+      ));
 
   // Volatility clustering: larger previous movements modestly
   // increase the next active period's volatility.
@@ -248,18 +283,23 @@ async function calculatePeriodProof(conn, data) {
   const clusteringFactor = 0.75 + previousVolatility * 0.25;
 
   const volatilityFactor = Math.min(1, Math.max(0,
-    baseVolatility * activityVolatility * clusteringFactor
+    smoothingFactor * activityVolatility * clusteringFactor
   ));
 
-  // Zero-drift market: symmetric shocks, no trading-position bias.
-  // 2.5 scales normal shocks into the selected risk range.
+  // Position-aligned trading:
+  // matching outcome earns a positive rate; opposing outcome is negative.
+  // The existing volatility shock determines magnitude, not direction.
+  const rateMagnitude = Math.min(
+    riskPercent,
+    Math.abs(riskPercent * volatilityFactor * normalShock / 2.5)
+  );
+
+  const positionDirection = outcome === playerPosition ? 1 : -1;
+
   const rate = moveCount === 0
     ? 0
-    : Math.max(-riskPercent, Math.min(riskPercent,
-        riskPercent * volatilityFactor * normalShock / 2.5
-      ));
+    : positionDirection * rateMagnitude;
 
-  const smoothingFactor = baseVolatility;
 
   const before = Number(balanceBefore);
   const after = Math.max(0, before * (1 + rate / 100));
@@ -383,7 +423,67 @@ async function verifyPeriodProof(conn, gameSessionId, periodIndex) {
   const collatzIntensity = mergeCount
     ? Math.min(1, collatzSteps / (mergeCount * 100)) : 0;
 
-  const message = [
+  const [economyRows] = await conn.execute(
+    `SELECT collatz_smooth_factor FROM economy_sessions
+      WHERE id = ? LIMIT 1`,
+    [proof.economy_session_id]
+  );
+
+  const baseVolatility = Math.min(0.8, Math.max(0.05,
+    Number(economyRows[0]?.collatz_smooth_factor) || 0.3
+  ));
+
+  const [priorStateRows] = await conn.execute(
+    `SELECT rate_percent, smoothing_factor
+       FROM provably_fair_periods
+      WHERE game_session_id = ? AND period_index < ?
+      ORDER BY period_index DESC LIMIT 1`,
+    [gameSessionId, periodIndex]
+  );
+
+  const previousSmoothingFactor = priorStateRows.length
+    ? Math.min(0.8, Math.max(0.05,
+        Number(priorStateRows[0].smoothing_factor) || baseVolatility
+      ))
+    : baseVolatility;
+
+  const storedHmac = String(proof.hmac_digest || '');
+  const playerPosition = String(
+    fairness.trading_position || proof.player_position || ''
+  ).toLowerCase();
+
+  const positionAlignedMessage = [
+    fairness.client_seed,
+    gameSessionId,
+    String(Number(periodIndex)),
+    eventDigest,
+    String(riskPercent),
+    baseVolatility.toFixed(6),
+    previousSmoothingFactor.toFixed(6),
+    playerPosition,
+    'drissnow-market-position-aligned-v3'
+  ].join(':');
+
+  const positionAlignedHmac = crypto.createHmac(
+    'sha256', Buffer.from(serverSeed, 'hex')
+  ).update(positionAlignedMessage).digest();
+
+  const adaptiveMessage = [
+    fairness.client_seed,
+    gameSessionId,
+    String(Number(periodIndex)),
+    eventDigest,
+    String(riskPercent),
+    baseVolatility.toFixed(6),
+    previousSmoothingFactor.toFixed(6),
+    'drissnow-market-volatility-v2'
+  ].join(':');
+
+  const adaptiveHmac = crypto.createHmac(
+    'sha256', Buffer.from(serverSeed, 'hex')
+  ).update(adaptiveMessage).digest();
+
+  const legacyMessage = [
     fairness.client_seed,
     gameSessionId,
     String(Number(periodIndex)),
@@ -392,19 +492,26 @@ async function verifyPeriodProof(conn, gameSessionId, periodIndex) {
     'drissnow-market-volatility-v1'
   ].join(':');
 
-  const hmac = crypto.createHmac(
+  const legacyHmac = crypto.createHmac(
     'sha256', Buffer.from(serverSeed, 'hex')
-  ).update(message).digest();
+  ).update(legacyMessage).digest();
 
-  const storedHmac = String(proof.hmac_digest || '');
+  const validDigest = /^[a-f0-9]{64}$/i.test(storedHmac);
+  const storedHmacBuffer = validDigest
+    ? Buffer.from(storedHmac, 'hex')
+    : null;
 
-  if (
-    !/^[a-f0-9]{64}$/i.test(storedHmac) ||
-    !crypto.timingSafeEqual(
-      hmac,
-      Buffer.from(storedHmac, 'hex')
-    )
-  ) {
+  const positionAlignedProof = Boolean(validDigest) &&
+    crypto.timingSafeEqual(positionAlignedHmac, storedHmacBuffer);
+
+  const adaptiveProof = !positionAlignedProof && Boolean(validDigest) &&
+    crypto.timingSafeEqual(adaptiveHmac, storedHmacBuffer);
+
+  const legacyProof = !positionAlignedProof && !adaptiveProof &&
+    Boolean(validDigest) &&
+    crypto.timingSafeEqual(legacyHmac, storedHmacBuffer);
+
+  if (!positionAlignedProof && !adaptiveProof && !legacyProof) {
     return {
       verified: false,
       status: 'legacy_or_hmac_mismatch',
@@ -412,6 +519,14 @@ async function verifyPeriodProof(conn, gameSessionId, periodIndex) {
       periodIndex: Number(periodIndex)
     };
   }
+
+  const hmac = positionAlignedProof
+    ? positionAlignedHmac
+    : adaptiveProof
+      ? adaptiveHmac
+      : legacyHmac;
+
+  const adaptiveSmoothingProof = positionAlignedProof || adaptiveProof;
 
   const randomByte = hmac[0];
   const outcome = randomByte < 128 ? 'odd' : 'even';
@@ -421,7 +536,7 @@ async function verifyPeriodProof(conn, gameSessionId, periodIndex) {
   const normalShock = Math.sqrt(-2 * Math.log(u1))
     * Math.cos(2 * Math.PI * u2);
 
-  const baseVolatility = Math.min(0.8, Math.max(0.05,
+  const legacyBaseVolatility = Math.min(0.8, Math.max(0.05,
     Number(proof.smoothing_factor) || 0.3
   ));
 
@@ -433,15 +548,31 @@ async function verifyPeriodProof(conn, gameSessionId, periodIndex) {
     + collatzIntensity * 0.15
   ));
 
-  const [previousRows] = await conn.execute(
-    `SELECT rate_percent FROM provably_fair_periods
-      WHERE game_session_id = ? AND period_index < ?
-      ORDER BY period_index DESC LIMIT 1`,
-    [gameSessionId, periodIndex]
-  );
+  const performanceScore = Math.min(1, Math.max(0,
+    mergeEfficiency * 0.45
+    + quality * 0.30
+    + collatzIntensity * 0.25
+  ));
 
-  const previousRate = previousRows.length
-    ? Number(previousRows[0].rate_percent) || 0 : 0;
+  const targetSmoothingFactor = Math.min(0.8, Math.max(0.05,
+    baseVolatility * (0.5 + performanceScore * 1.5)
+  ));
+
+  const expectedSmoothingFactor = adaptiveSmoothingProof
+    ? (moveCount === 0
+        ? previousSmoothingFactor
+        : Math.min(0.8, Math.max(0.05,
+            previousSmoothingFactor
+            + 0.35 * (targetSmoothingFactor - previousSmoothingFactor)
+          )))
+    : legacyBaseVolatility;
+
+  const effectiveSmoothingFactor = adaptiveSmoothingProof
+    ? expectedSmoothingFactor
+    : legacyBaseVolatility;
+
+  const previousRate = priorStateRows.length
+    ? Number(priorStateRows[0].rate_percent) || 0 : 0;
 
   const previousVolatility = Math.min(1,
     Math.abs(previousRate) / riskPercent
@@ -449,14 +580,21 @@ async function verifyPeriodProof(conn, gameSessionId, periodIndex) {
 
   const clusteringFactor = 0.75 + previousVolatility * 0.25;
   const volatilityFactor = Math.min(1, Math.max(0,
-    baseVolatility * activityVolatility * clusteringFactor
+    effectiveSmoothingFactor * activityVolatility * clusteringFactor
   ));
+
+  const expectedRateMagnitude = Math.min(
+    riskPercent,
+    Math.abs(riskPercent * volatilityFactor * normalShock / 2.5)
+  );
 
   const expectedRate = moveCount === 0
     ? 0
-    : Math.max(-riskPercent, Math.min(riskPercent,
-        riskPercent * volatilityFactor * normalShock / 2.5
-      ));
+    : positionAlignedProof
+      ? (outcome === playerPosition ? 1 : -1) * expectedRateMagnitude
+      : Math.max(-riskPercent, Math.min(riskPercent,
+          riskPercent * volatilityFactor * normalShock / 2.5
+        ));
 
   const expectedAfter = Math.max(
     0,
@@ -472,10 +610,17 @@ async function verifyPeriodProof(conn, gameSessionId, periodIndex) {
     hmac: hmac.toString('hex') === storedHmac,
     randomByte: randomByte === Number(proof.random_byte),
     outcome: outcome === proof.outcome,
+    position: !positionAlignedProof || (
+      ['odd', 'even'].includes(playerPosition) &&
+      String(proof.player_position || '').toLowerCase() === playerPosition
+    ),
     eventCount: mergeCount === Number(proof.event_count),
     moveCount: moveCount === Number(proof.move_count),
     mergeEfficiency: close(
       mergeEfficiency, Number(proof.merge_efficiency)
+    ),
+    smoothingFactor: close(
+      expectedSmoothingFactor, Number(proof.smoothing_factor)
     ),
     rate: close(expectedRate, Number(proof.rate_percent)),
     balance: close(expectedAfter, Number(proof.balance_after))
@@ -486,7 +631,11 @@ async function verifyPeriodProof(conn, gameSessionId, periodIndex) {
   return {
     verified,
     status: verified ? 'verified' : 'verification_failed',
-    algorithm: 'drissnow-market-volatility-v1',
+    algorithm: positionAlignedProof
+      ? 'drissnow-market-position-aligned-v3'
+      : adaptiveProof
+        ? 'drissnow-market-volatility-v2'
+        : 'drissnow-market-volatility-v1',
     gameSessionId,
     periodIndex: Number(periodIndex),
     moveCount,

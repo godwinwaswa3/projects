@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import {
   Chart as ChartJS,
   CategoryScale,
@@ -11,6 +12,7 @@ import {
   Filler
 } from 'chart.js'
 import { Line, Bar, Doughnut } from 'react-chartjs-2'
+import { getGameExplorerSession } from '../api/api'
 
 ChartJS.register(
   CategoryScale,
@@ -155,7 +157,39 @@ function RawTable({ title, rows, columns, emptyMessage }) {
 }
 
 export default function GameExplorerVisuals({ session }) {
-  const analytics = session.analytics || {}
+  const [liveSession, setLiveSession] = useState(session)
+  const sessionId = session?.game_session_id || session?.id
+
+  useEffect(() => {
+    setLiveSession(session)
+  }, [session])
+
+  useEffect(() => {
+    if (!sessionId) return undefined
+
+    let stopped = false
+
+    const refresh = async () => {
+      try {
+        const response = await getGameExplorerSession(sessionId)
+        const updated = response?.session || response?.data?.session
+        if (!stopped && updated) setLiveSession(updated)
+      } catch (error) {
+        console.warn('Live game analytics refresh failed:', error)
+      }
+    }
+
+    refresh()
+    const interval = setInterval(refresh, 5000)
+
+    return () => {
+      stopped = true
+      clearInterval(interval)
+    }
+  }, [sessionId])
+
+  const currentSession = liveSession || session
+  const analytics = currentSession.analytics || {}
   const summary = analytics.summary || {}
   const moves = analytics.moves || []
   const merges = analytics.merges || []
@@ -164,6 +198,56 @@ export default function GameExplorerVisuals({ session }) {
   )
   const fairness = analytics.fairness
   const fairnessPeriods = analytics.fairnessPeriods || []
+
+  const smoothingPeriods = [...fairnessPeriods].sort(
+    (a, b) => Number(a.period_index) - Number(b.period_index)
+  )
+  const smoothingLabels = smoothingPeriods.map(
+    period => `P${period.period_index}`
+  )
+  const smoothingValues = smoothingPeriods.map(
+    period => numeric(period.smoothing_factor)
+  )
+  const smoothingEfficiency = smoothingPeriods.map(
+    period => numeric(period.merge_efficiency)
+  )
+  const latestSmoothing = [...smoothingValues].reverse().find(
+    value => value !== null
+  )
+  const smoothingChartData = {
+    labels: smoothingLabels,
+    datasets: [{
+      label: 'Adaptive smoothing factor',
+      data: smoothingValues,
+      borderColor: COLORS.purple,
+      backgroundColor: 'rgba(177, 138, 255, 0.15)',
+      fill: true,
+      tension: 0.25,
+      spanGaps: false
+    }]
+  }
+  const smoothingEfficiencyData = {
+    labels: smoothingLabels,
+    datasets: [
+      {
+        label: 'Smoothing factor',
+        data: smoothingValues,
+        borderColor: COLORS.purple,
+        backgroundColor: 'rgba(177, 138, 255, 0.12)',
+        tension: 0.25,
+        yAxisID: 'y'
+      },
+      {
+        label: 'Merge efficiency',
+        data: smoothingEfficiency,
+        borderColor: COLORS.green,
+        backgroundColor: 'rgba(57, 217, 138, 0.10)',
+        tension: 0.25,
+        yAxisID: 'y1'
+      }
+    ]
+  }
+
 
   const labels = periods.map(period => `P${period.period_index}`)
 
@@ -470,6 +554,92 @@ export default function GameExplorerVisuals({ session }) {
       </section>
 
       <section className="gx-detail-section">
+        <section className="gx-section">
+          <h4>Adaptive smoothing dynamics</h4>
+          <p className="gx-muted">
+            Live five-second refresh from recorded provably-fair periods.
+            The smoothing factor adapts to merge efficiency and activity quality.
+          </p>
+          <div className="gx-chart-grid">
+            <ChartPanel
+              title="Smoothing factor over time"
+              description={`Latest recorded factor: ${fmt(latestSmoothing, 6)} · Allowed range: 0.05–0.80`}
+            >
+              {smoothingPeriods.length ? (
+                <div className="gx-smoothing-chart-canvas">
+<Line
+                  data={smoothingChartData}
+                  options={{
+                    ...chartOptions,
+                    scales: {
+                      ...chartOptions.scales,
+                      y: {
+                        ...(chartOptions.scales?.y || {}),
+                        min: 0,
+                        max: 1,
+                        ticks: {
+                          callback: value => `${Number(value) * 100}%`
+                        },
+                        title: {
+                          display: true,
+                          text: 'Smoothing factor (0–100%)',
+                          color: COLORS.muted
+                        }
+                      }
+                    }
+                  }}
+                />
+                </div>
+              ) : (
+                <ChartEmpty emptyMessage="No smoothing period records yet." />
+              )}
+            </ChartPanel>
+            <ChartPanel
+              title="Smoothing vs merge efficiency"
+              description="Compare adaptive smoothing with recorded merge efficiency per period."
+            >
+              {smoothingPeriods.length ? (
+                <div className="gx-smoothing-chart-canvas">
+<Line
+                  data={smoothingEfficiencyData}
+                  options={{
+                    ...chartOptions,
+                    scales: {
+                      ...chartOptions.scales,
+                      y: {
+                        type: 'linear',
+                        position: 'left',
+                        min: 0,
+                        max: 0.8,
+                        title: {
+                          display: true,
+                          text: 'Smoothing factor',
+                          color: COLORS.purple
+                        }
+                      },
+                      y1: {
+                        type: 'linear',
+                        position: 'right',
+                        min: 0,
+                        max: 1,
+                        grid: { drawOnChartArea: false },
+                        title: {
+                          display: true,
+                          text: 'Merge efficiency',
+                          color: COLORS.green
+                        }
+                      }
+                    }
+                  }}
+                />
+                </div>
+              ) : (
+                <ChartEmpty emptyMessage="No smoothing period records yet." />
+              )}
+            </ChartPanel>
+          </div>
+        </section>
+
         <h4>Provably-fair analytics</h4>
         {fairness ? (
           <>

@@ -49,6 +49,150 @@ function clamp(value, min, max) {
  * Processes missing completed five-second periods.
  * Caller owns transaction and session locking.
  */
+
+/**
+ * Pays a configurable DRN reward from existing pool inventory.
+ * Caller owns the transaction and economy-session lock.
+ */
+async function transferPeriodDrnReward(conn, session, periodIndex, balanceBefore, balanceAfter) {
+  const gainKes = Math.max(0, Number(balanceAfter) - Number(balanceBefore));
+
+  if (gainKes <= 0 || !session.wallet_id) return null;
+
+  const [walletRows] = await conn.execute(
+    `SELECT wallet_type
+       FROM player_wallets
+      WHERE id = ? AND player_id = ?
+      LIMIT 1`,
+    [session.wallet_id, session.player_id]
+  );
+
+  if (!walletRows.length) return null;
+
+  const walletType = walletRows[0].wallet_type;
+
+  const [configRows] = await conn.execute(
+    `SELECT session_reward_percent
+       FROM network_economy_config
+      WHERE id = 1
+      FOR UPDATE`
+  );
+
+  if (!configRows.length) return null;
+
+  const rewardPercent = Number(configRows[0].session_reward_percent);
+
+  if (!Number.isFinite(rewardPercent) || rewardPercent <= 0) return null;
+
+  const [poolRows] = await conn.execute(
+    `SELECT kes_reserve, drn_reserve
+       FROM network_liquidity_pools
+      WHERE wallet_type = ? AND quote_currency = 'KES'
+      FOR UPDATE`,
+    [walletType]
+  );
+
+  if (!poolRows.length) return null;
+
+  const poolKes = Number(poolRows[0].kes_reserve);
+  const poolDrn = Number(poolRows[0].drn_reserve);
+
+  if (poolKes <= 0 || poolDrn <= 0) return null;
+
+  const priceKes = poolKes / poolDrn;
+  const rewardValueKes = gainKes * rewardPercent / 100;
+  const requestedDrn = rewardValueKes / priceKes;
+  const rewardDrn = Math.min(requestedDrn, poolDrn);
+
+  if (!Number.isFinite(rewardDrn) || rewardDrn < 0.00000001) return null;
+
+  const rewardText = rewardDrn.toFixed(8);
+  const referenceId = `session-reward:${session.id}:${periodIndex}`;
+
+  // Ensure the player's wallet exists, then lock it.
+  await conn.execute(
+    `INSERT IGNORE INTO native_token_wallets
+       (id, player_id, wallet_type, balance)
+     VALUES (?, ?, ?, 0)`,
+    [crypto.randomUUID(), session.player_id, walletType]
+  );
+
+  const [nativeRows] = await conn.execute(
+    `SELECT id, balance
+       FROM native_token_wallets
+      WHERE player_id = ? AND wallet_type = ?
+      FOR UPDATE`,
+    [session.player_id, walletType]
+  );
+
+  if (!nativeRows.length) throw new Error('Native-token wallet could not be created.');
+
+  const nativeWallet = nativeRows[0];
+  const before = Number(nativeWallet.balance);
+  const after = before + rewardDrn;
+
+  const [poolUpdate] = await conn.execute(
+    `UPDATE network_liquidity_pools
+        SET drn_reserve = drn_reserve - ?,
+            total_drn_removed = total_drn_removed + ?
+      WHERE wallet_type = ?
+        AND quote_currency = 'KES'
+        AND drn_reserve >= ?`,
+    [rewardText, rewardText, walletType, rewardText]
+  );
+
+  if (poolUpdate.affectedRows !== 1) {
+    throw new Error('Insufficient DRN pool inventory for session reward.');
+  }
+
+  await conn.execute(
+    `UPDATE native_token_wallets
+        SET balance = balance + ?
+      WHERE id = ?`,
+    [rewardText, nativeWallet.id]
+  );
+
+  await conn.execute(
+    `INSERT INTO native_token_transactions (
+       id, player_id, wallet_type, entry_type, amount,
+       balance_before, balance_after, reference_id, description
+     ) VALUES (?, ?, ?, 'transfer_in', ?, ?, ?, ?, ?)`,
+    [
+      crypto.randomUUID(),
+      session.player_id,
+      walletType,
+      rewardText,
+      before.toFixed(8),
+      after.toFixed(8),
+      referenceId,
+      `Period ${periodIndex} reward: ${rewardPercent}% of positive KES gain`
+    ]
+  );
+
+  const newPoolDrn = poolDrn - rewardDrn;
+
+  await conn.execute(
+    `INSERT INTO network_liquidity_transactions (
+       id, wallet_type, quote_currency, entry_type,
+       kes_amount, drn_amount, kes_before, kes_after,
+       drn_before, drn_after, reference_id, description
+     ) VALUES (?, ?, 'KES', 'session_reward', 0, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      crypto.randomUUID(),
+      walletType,
+      rewardText,
+      poolKes.toFixed(2),
+      poolKes.toFixed(2),
+      poolDrn.toFixed(8),
+      newPoolDrn.toFixed(8),
+      referenceId,
+      'DRN session reward paid from pool inventory'
+    ]
+  );
+
+  return rewardDrn;
+}
+
 async function processCollatzPeriods(conn, session, elapsedSeconds) {
   if (session.interest_mode !== 'collatz') {
     throw new Error('Session is not using Collatz interest.');
@@ -168,6 +312,14 @@ async function processCollatzPeriods(conn, session, elapsedSeconds) {
         periodMoveCount,
         periodMergeEfficiency
       ]
+    );
+
+    await transferPeriodDrnReward(
+      conn,
+      session,
+      nextPeriod,
+      balance,
+      after
     );
 
     index++;

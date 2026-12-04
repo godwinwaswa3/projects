@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import DrnReservePanel from './DrnReservePanel'
 import {
   getGameExplorerOverview,
   getGameExplorerHistory,
@@ -158,6 +159,8 @@ export default function GameExplorer() {
 
   return (
     <section className="game-explorer">
+      <DrnReservePanel />
+
       <div className="gx-header">
         <div>
           <span className="gx-eyebrow">PLAYER ANALYTICS</span>

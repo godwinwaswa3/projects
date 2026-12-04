@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
+import DrnReserveAdmin from './DrnReserveAdmin'
 import {
   getAdminGameExplorerOverview,
   getAdminGameExplorerHistory,
-  getAdminGameExplorerSession
+  getAdminGameExplorerSession,
+  getAdminTreasury,
+  configureAdminTreasuryWallet,
+  createAdminTreasuryAdjustment
 } from '../api/api'
 import './AdminGameExplorer.css'
 
@@ -72,6 +76,236 @@ function SessionDetails({ session }) {
         Carry-in is estimated from duration minus gas issued. It is not a new gas purchase.
       </p>
     </div>
+  )
+}
+
+
+function TreasuryPanel() {
+  const [data, setData] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  const [currency, setCurrency] = useState('KES')
+  const [walletType, setWalletType] = useState('demo')
+  const [amount, setAmount] = useState('')
+  const [direction, setDirection] = useState('in')
+  const [description, setDescription] = useState('')
+
+  const refresh = useCallback(async () => {
+    setError('')
+    try {
+      const result = await getAdminTreasury()
+      setData(result)
+    } catch (err) {
+      setError(err.message || 'Could not load treasury data.')
+    }
+  }, [])
+
+  useEffect(() => { refresh() }, [refresh])
+
+  async function configureWallet(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      await configureAdminTreasuryWallet(currency, walletType)
+      setMessage(`${currency} ${walletType} treasury wallet is ready.`)
+      await refresh()
+    } catch (err) {
+      setError(err.message || 'Could not configure wallet.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function adjustWallet(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      await createAdminTreasuryAdjustment({
+        currency, walletType, direction, amount, description
+      })
+      setMessage('Adjustment recorded in the treasury ledger.')
+      setAmount('')
+      setDescription('')
+      await refresh()
+    } catch (err) {
+      setError(err.message || 'Adjustment failed.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const wallets = data?.wallets || []
+  const trend = data?.trend || []
+  const transactions = data?.transactions || []
+  const money = value => Number(value || 0).toLocaleString(undefined, {
+    minimumFractionDigits: 2, maximumFractionDigits: 2
+  })
+  const maxTrend = Math.max(1, ...trend.map(row => Math.abs(Number(row.game_profit_loss || 0))))
+
+  return (
+    <section className="agx-treasury">
+      <div className="agx-heading">
+        <div>
+          <h3>House treasury</h3>
+          <p className="agx-treasury-subtitle">
+            Live reserve balances, player stakes, payouts and realized game results
+          </p>
+        </div>
+        <button type="button" className="agx-refresh" onClick={refresh} disabled={busy}>
+          ↻ Refresh treasury
+        </button>
+      </div>
+
+      {error && <div className="agx-error">{error}</div>}
+      {message && <div className="agx-treasury-message">{message}</div>}
+
+      <div className="agx-treasury-wallets">
+        {wallets.length ? wallets.map(wallet => {
+          const profit = Number(wallet.game_profit_loss || 0)
+          return (
+            <article className="agx-treasury-wallet" key={`${wallet.currency}-${wallet.wallet_type}`}>
+              <div className="agx-treasury-wallet-top">
+                <span>{wallet.currency} · {wallet.wallet_type.toUpperCase()}</span>
+                <small>HOUSE WALLET</small>
+              </div>
+              <strong className="agx-treasury-balance">
+                {wallet.currency} {money(wallet.balance)}
+              </strong>
+              <div className="agx-treasury-stats">
+                <div><span>Stakes received</span><b>{money(wallet.total_stakes)}</b></div>
+                <div><span>Player payouts</span><b>{money(wallet.total_payouts)}</b></div>
+                <div><span>Reserve funding</span><b>{money(wallet.reserve_funding)}</b></div>
+                <div><span>Reserve withdrawals</span><b>{money(wallet.reserve_withdrawals)}</b></div>
+              </div>
+              <div className="agx-treasury-net">
+                <span>Realized game profit / loss</span>
+                <b className={profit >= 0 ? 'agx-positive' : 'agx-negative'}>
+                  {profit < 0 ? '−' : '+'}{wallet.currency} {money(Math.abs(profit))}
+                </b>
+              </div>
+            </article>
+          )
+        }) : (
+          <div className="agx-empty">No treasury wallets configured yet. Create one below.</div>
+        )}
+      </div>
+
+      <div className="agx-treasury-note">
+        Game profit/loss = stakes received minus player settlements paid. Reserve funding and
+        withdrawals are shown separately and do not count as game profit. Demo and real wallets
+        are never combined.
+      </div>
+
+      <div className="agx-treasury-columns">
+        <form className="agx-treasury-form" onSubmit={configureWallet}>
+          <h4>Configure house wallet</h4>
+          <label>Currency
+            <input value={currency} onChange={e => setCurrency(e.target.value.toUpperCase().slice(0, 3))}
+              minLength="3" maxLength="3" pattern="[A-Za-z]{3}" required />
+          </label>
+          <label>Wallet type
+            <select value={walletType} onChange={e => setWalletType(e.target.value)}>
+              <option value="demo">Demo</option>
+              <option value="real">Real</option>
+            </select>
+          </label>
+          <button type="submit" disabled={busy}>Create / select wallet</button>
+        </form>
+
+        <form className="agx-treasury-form" onSubmit={adjustWallet}>
+          <h4>Record reserve adjustment</h4>
+          <label>Wallet
+            <select value={`${currency}:${walletType}`} onChange={e => {
+              const [nextCurrency, nextType] = e.target.value.split(':')
+              setCurrency(nextCurrency)
+              setWalletType(nextType)
+            }}>
+              {wallets.map(wallet => (
+                <option key={`${wallet.currency}:${wallet.wallet_type}`}
+                  value={`${wallet.currency}:${wallet.wallet_type}`}>
+                  {wallet.currency} · {wallet.wallet_type}
+                </option>
+              ))}
+              {!wallets.length && <option value="KES:demo">KES · demo</option>}
+            </select>
+          </label>
+          <label>Adjustment type
+            <select value={direction} onChange={e => setDirection(e.target.value)}>
+              <option value="in">Add reserve funds</option>
+              <option value="out">Withdraw reserve funds</option>
+            </select>
+          </label>
+          <label>Amount
+            <input type="number" min="0.01" step="0.01" value={amount}
+              onChange={e => setAmount(e.target.value)} required />
+          </label>
+          <label>Reason / reference
+            <input value={description} onChange={e => setDescription(e.target.value)}
+              maxLength="255" placeholder="Explain this reserve movement" required />
+          </label>
+          <button type="submit" disabled={busy || !wallets.some(w =>
+            w.currency === currency && w.wallet_type === walletType)}>
+            {busy ? 'Saving...' : 'Record adjustment'}
+          </button>
+        </form>
+      </div>
+
+      <div className="agx-heading">
+        <h3>Daily house performance</h3>
+        <span>Last 30 days · grouped by wallet</span>
+      </div>
+      {trend.length ? (
+        <div className="agx-treasury-trend">
+          {trend.map((row, index) => {
+            const value = Number(row.game_profit_loss || 0)
+            return (
+              <div className="agx-trend-row" key={`${row.day}-${row.currency}-${row.wallet_type}-${index}`}>
+                <span>{new Date(row.day).toLocaleDateString()} · {row.currency} {row.wallet_type}</span>
+                <div className="agx-trend-track">
+                  <div className={value >= 0 ? 'agx-trend-bar agx-positive-bg' : 'agx-trend-bar agx-negative-bg'}
+                    style={{ width: `${Math.max(2, Math.abs(value) / maxTrend * 100)}%` }} />
+                </div>
+                <b className={value >= 0 ? 'agx-positive' : 'agx-negative'}>
+                  {value < 0 ? '−' : '+'}{money(Math.abs(value))}
+                </b>
+              </div>
+            )
+          })}
+        </div>
+      ) : <div className="agx-empty">No treasury activity recorded in this period.</div>}
+
+      <div className="agx-heading">
+        <h3>Treasury transaction ledger</h3>
+        <span>{transactions.length} latest records</span>
+      </div>
+      {transactions.length ? (
+        <div className="agx-table-wrap">
+          <table className="agx-treasury-table">
+            <thead><tr>
+              <th>Date</th><th>Wallet</th><th>Entry</th><th>Amount</th>
+              <th>Balance after</th><th>Description / reference</th>
+            </tr></thead>
+            <tbody>
+              {transactions.map(row => (
+                <tr key={row.id}>
+                  <td>{new Date(row.created_at).toLocaleString()}</td>
+                  <td>{row.currency} · {row.wallet_type}</td>
+                  <td>{row.entry_type}</td>
+                  <td>{money(row.amount)}</td>
+                  <td>{money(row.balance_after)}</td>
+                  <td title={row.reference_id}>{row.description || row.reference_id}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : <div className="agx-empty">No treasury ledger entries yet.</div>}
+    </section>
   )
 }
 
@@ -166,6 +400,8 @@ export default function AdminGameExplorer() {
 
   return (
     <section className="admin-game-explorer">
+      <DrnReserveAdmin />
+
       <div className="agx-header">
         <div>
           <span className="agx-eyebrow">ADMINISTRATION</span>
@@ -225,6 +461,8 @@ export default function AdminGameExplorer() {
           </div>
 
           <p className="agx-note">{overview.accountingNote}</p>
+
+          <TreasuryPanel />
 
           <div className="agx-heading">
             <h3>Platform game history</h3>

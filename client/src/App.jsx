@@ -26,6 +26,7 @@ import {
   recordMoveEvent
 } from './api/api'
 
+import { getGameSessionOutcomes } from './api/api'
 import './App.css'
 import './styles/provably-fair.css'
 import './styles/investment-modal.css'
@@ -227,6 +228,10 @@ const [authReady, setAuthReady] = useState(false)
   const [investmentEconomySessionId, setInvestmentEconomySessionId] = useState(null)
 
   const [liveEconomyState, setLiveEconomyState] = useState(null)
+  const [liveTradeOutcomes, setLiveTradeOutcomes] = useState([])
+  const [outcomeDashboardOpen, setOutcomeDashboardOpen] = useState(false)
+  const [outcomeTrackerError, setOutcomeTrackerError] = useState('')
+
 
   useEffect(() => {
     if (!investmentEconomySessionId) {
@@ -293,6 +298,45 @@ const [authReady, setAuthReady] = useState(false)
   }, [investmentWalletId])
 
   const sessionPromiseRef = useRef(null)
+
+  useEffect(() => {
+    if (route !== '/play' || !gameSessionReady || !sessionPromiseRef.current) {
+      setLiveTradeOutcomes([])
+      setOutcomeTrackerError('')
+      return
+    }
+
+    let stopped = false
+    let intervalId
+
+    const refreshOutcomes = async () => {
+      try {
+        const session = await sessionPromiseRef.current
+        if (!session?.sessionId || stopped) return
+
+        const result = await getGameSessionOutcomes(session.sessionId)
+
+        if (!stopped && result?.success) {
+          setLiveTradeOutcomes(Array.isArray(result.outcomes) ? result.outcomes : [])
+          setOutcomeTrackerError('')
+        }
+      } catch (error) {
+        if (!stopped) {
+          setOutcomeTrackerError(error?.message || 'Outcomes temporarily unavailable.')
+        }
+      }
+    }
+
+    refreshOutcomes()
+    intervalId = setInterval(refreshOutcomes, 5000)
+
+    return () => {
+      stopped = true
+      if (intervalId) clearInterval(intervalId)
+    }
+  }, [route, gameSessionReady, investmentEconomySessionId])
+
+
 const scoreClaimedRef = useRef(false)
 const boardRef = useRef(board)
 const scoreRef = useRef(0)
@@ -678,24 +722,14 @@ useEffect(() => {
 
       const session = await sessionPromiseRef.current
 
-      // Wait for queued requests. A failed incremental gas request
-      // must not prevent final cumulative gas reconciliation.
+      // Wait for in-flight gameplay requests to finish.
+      // Do not award additional gas after game-over.
       await Promise.all([
         gasQueueRef.current.catch(error => {
           console.warn('An incremental gas request failed:', error)
         }),
         stateQueueRef.current
       ])
-
-      // Reconcile every score milestone before claiming the bonus.
-      const gasResponse = await claimScoreGas(
-        score,
-        session.sessionId
-      )
-
-      if (!gasResponse || !gasResponse.success) {
-        throw new Error('Final score gas recovery was unsuccessful.')
-      }
 
       // Claim the credit bonus only after gas recovery succeeds.
       const response = await claimScoreBonus(
@@ -802,9 +836,22 @@ useEffect(() => {
   setMilestoneQueue([])
 
   async function processMilestones() {
-    for (const value of queue) {
-      try {
-        const response = await claimMilestone(value)
+    try {
+      const sessionPromise = sessionPromiseRef.current;
+
+      if (!sessionPromise) {
+        throw new Error('No active game session for milestone reward');
+      }
+
+      const session = await sessionPromise;
+
+      if (!session?.sessionId) {
+        throw new Error('Game session ID missing for milestone reward');
+      }
+
+      for (const value of queue) {
+        try {
+          const response = await claimMilestone(value, session.sessionId)
 
         if (response.firstTime && response.bonus > 0) {
           setRewardMessage(
@@ -817,12 +864,15 @@ useEffect(() => {
             await loadCredits()
           }
         }
-      } catch (error) {
-        console.error(
-          `Milestone ${value} reward error:`,
-          error
-        )
+        } catch (error) {
+          console.error(
+            `Milestone ${value} reward error:`,
+            error
+          )
+        }
       }
+    } catch (error) {
+      console.error('Milestone reward queue error:', error)
     }
   }
 
@@ -949,7 +999,7 @@ useEffect(() => {
     }
 
     // Queue cumulative score-to-gas requests sequentially.
-    if (result.gained > 0 && sessionPromiseRef.current) {
+    if (result.gained > 0 && !updatedGameOver && sessionPromiseRef.current) {
       const gameSessionPromise = sessionPromiseRef.current
 
       const queuedRequest = gasQueueRef.current
@@ -1143,59 +1193,6 @@ function handleSignedOut() {
         </section>
       )}
 
-      {route === '/' && (
-      <section className="dashboard">
-        <div className="welcome">
-          <span className="eyebrow">YOUR GAME SPACE</span>
-          <h2>Think ahead.<br /><span>Make your move.</span></h2>
-          <p>Combine the tiles. Reach 2048. Keep growing.</p>
-        </div>
-
-        <div className="stats">
-          <div className="stat-card">
-            <span>CURRENT SCORE</span>
-            <strong>{score.toLocaleString()}</strong>
-          </div>
-          <div className="stat-card">
-            <span>BEST SCORE</span>
-            <strong>{best.toLocaleString()}</strong>
-          </div>
-          <div className="stat-card">
-            <span>TOP TILE</span>
-            <strong>{highestTile.toLocaleString()}</strong>
-          </div>
-          
-<div className="stat-card credits-stat">
-  <span>PEANUT CREDITS</span>
-
-  <strong>
-    {creditsLoading
-      ? '...'
-      : credits !== null
-        ? credits.toLocaleString()
-        : '--'}
-  </strong>
-
-  {creditsError && (
-    <small className="credits-error">
-      {creditsError}
-    </small>
-  )}
-
-  <button
-    className="credits-refresh"
-    onClick={loadCredits}
-    disabled={creditsLoading}
-  >
-    ↻ Refresh
-  </button>
-</div>
-
-          
-        </div>
-      </section>
-      )}
-
       {route === '/play' && (
       <section className="game-section">
         <div className="stats play-stats">
@@ -1276,6 +1273,193 @@ function handleSignedOut() {
             </button>
           </div>
         </div>
+
+
+        
+        <button
+          type="button"
+          className="live-outcome-trigger"
+          onClick={() => setOutcomeDashboardOpen(true)}
+          aria-haspopup="dialog"
+          aria-expanded={outcomeDashboardOpen}
+        >
+          <span className="live-outcome-trigger-left">
+            <span className="live-outcome-trigger-dot" />
+            <span>
+              <strong>LIVE TICKS</strong>
+              <small>
+                {liveTradeOutcomes[0]
+                  ? `LATEST: ${String(liveTradeOutcomes[0].outcome).toUpperCase()}`
+                  : 'WAITING FOR FIRST TICK'}
+              </small>
+            </span>
+          </span>
+          <span className="live-outcome-trigger-right">
+            VIEW DASHBOARD <span aria-hidden="true">↗</span>
+          </span>
+        </button>
+
+        {outcomeDashboardOpen && (
+          <div
+            className="outcome-dashboard-overlay"
+            onClick={() => setOutcomeDashboardOpen(false)}
+          >
+            <div
+              className="outcome-dashboard-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Live trading outcomes dashboard"
+              onClick={event => event.stopPropagation()}
+            >
+              <div className="outcome-dashboard-modal-header">
+                <div>
+                  <span className="outcome-kicker">DRISSNOW • LIVE MONITOR</span>
+                  <h3>Trading outcomes</h3>
+                </div>
+                <button
+                  type="button"
+                  className="outcome-dashboard-close"
+                  onClick={() => setOutcomeDashboardOpen(false)}
+                  aria-label="Close live outcomes dashboard"
+                >
+                  ×
+                </button>
+              </div>
+<section className="live-outcome-tracker" aria-live="polite">
+          <div className="outcome-tracker-heading">
+            <div>
+              <span className="outcome-kicker">LIVE TRADING OUTCOMES</span>
+              <strong>
+                YOUR POSITION: {String(tradingPosition || 'odd').toUpperCase()}
+              </strong>
+            </div>
+            <span className="outcome-live-indicator">
+              <i /> 5-SECOND TICKS
+            </span>
+          </div>
+
+          {(() => {
+            const latest = liveTradeOutcomes[0]
+            const position = String(tradingPosition || 'odd').toLowerCase()
+            const outcome = String(latest?.outcome || '').toLowerCase()
+            const isValid = outcome === 'odd' || outcome === 'even'
+            const isWin = isValid && outcome === position
+            const isLoss = isValid && outcome !== position
+            const oddCount = liveTradeOutcomes.filter(x => x.outcome === 'odd').length
+            const evenCount = liveTradeOutcomes.filter(x => x.outcome === 'even').length
+            const wins = liveTradeOutcomes.filter(x =>
+              (x.outcome === 'odd' || x.outcome === 'even') &&
+              x.outcome === position
+            ).length
+            const losses = liveTradeOutcomes.filter(x =>
+              (x.outcome === 'odd' || x.outcome === 'even') &&
+              x.outcome !== position
+            ).length
+
+            const currency = investmentCurrency || 'KES'
+            const formatPnl = value => {
+              const amount = Number(value || 0)
+              const sign = amount > 0 ? '+' : amount < 0 ? '−' : ''
+              return `${sign}${Math.abs(amount).toLocaleString(undefined, {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2
+              })} ${currency}`
+            }
+            const latestTickPnl = latest ? Number(latest.tickProfitLoss || 0) : null
+            const cumulativePnl = latest ? Number(latest.cumulativeProfitLoss || 0) : null
+
+            return (
+              <>
+                <div className="outcome-latest-row">
+                  <div className="outcome-latest">
+                    <span>LATEST OUTCOME</span>
+                    <strong className={isValid ? `outcome-${outcome}` : ''}>
+                      {isValid ? outcome.toUpperCase() : 'PENDING'}
+                    </strong>
+                  </div>
+                  <div className={`outcome-result ${isWin ? 'is-win' : isLoss ? 'is-loss' : ''}`}>
+                    {isWin ? 'WIN' : isLoss ? 'LOSS' : 'AWAITING TICK'}
+                  </div>
+                  <small>
+                    {latest ? `PERIOD #${latest.periodIndex}` : 'NO COMPLETED PERIOD'}
+                  </small>
+                </div>
+
+                <div className="outcome-pnl-grid">
+                  <div className="outcome-pnl-card">
+                    <span>LATEST TICK P/L</span>
+                    <strong className={
+                      latestTickPnl === null
+                        ? ''
+                        : latestTickPnl > 0
+                          ? 'pnl-positive'
+                          : latestTickPnl < 0
+                            ? 'pnl-negative'
+                            : 'pnl-neutral'
+                    }>
+                      {latestTickPnl === null ? '—' : formatPnl(latestTickPnl)}
+                    </strong>
+                    <small>Actual balance movement this tick</small>
+                  </div>
+                  <div className="outcome-pnl-card">
+                    <span>CUMULATIVE SESSION P/L</span>
+                    <strong className={
+                      cumulativePnl === null
+                        ? ''
+                        : cumulativePnl > 0
+                          ? 'pnl-positive'
+                          : cumulativePnl < 0
+                            ? 'pnl-negative'
+                            : 'pnl-neutral'
+                    }>
+                      {cumulativePnl === null ? '—' : formatPnl(cumulativePnl)}
+                    </strong>
+                    <small>All completed ticks since session start</small>
+                  </div>
+                </div>
+
+                <div className="outcome-counts">
+                  <div><span>ODD</span><strong>{oddCount}</strong></div>
+                  <div><span>EVEN</span><strong>{evenCount}</strong></div>
+                  <div><span>WINS</span><strong>{wins}</strong></div>
+                  <div><span>LOSSES</span><strong>{losses}</strong></div>
+                </div>
+
+                <div className="outcome-history">
+                  <span>RECENT TICKS</span>
+                  <div className="outcome-history-list">
+                    {liveTradeOutcomes.length ? liveTradeOutcomes.slice(0, 12).map(item => (
+                      <span
+                        key={item.periodIndex}
+                        className={`outcome-history-chip ${item.outcome === 'odd' ? 'outcome-odd' : 'outcome-even'}`}
+                        title={`Period ${item.periodIndex}: ${String(item.outcome).toUpperCase()}`}
+                      >
+                        <strong>{String(item.outcome || '?').toUpperCase()}</strong>
+                        <small className={
+                          Number(item.tickProfitLoss || 0) > 0
+                            ? 'pnl-positive'
+                            : Number(item.tickProfitLoss || 0) < 0
+                              ? 'pnl-negative'
+                              : 'pnl-neutral'
+                        }>
+                          {formatPnl(item.tickProfitLoss)}
+                        </small>
+                      </span>
+                    )) : <small>Waiting for the first completed tick…</small>}
+                  </div>
+                </div>
+              </>
+            )
+          })()}
+
+          {outcomeTrackerError && (
+            <small className="outcome-tracker-error">{outcomeTrackerError}</small>
+          )}
+        </section>
+            </div>
+          </div>
+        )}
+
 
         <div
           className="game-board"
@@ -1380,6 +1564,342 @@ function handleSignedOut() {
       )}
 
       {route === '/' && (
+        <section className="home-guide-deep-dive">
+          <div className="home-guide-hero">
+            <span className="eyebrow">THE DRISSNOW PLAYBOOK</span>
+            <h2>Understand the game.<br /><span>Master your decisions.</span></h2>
+            <p>
+              Drissnow combines the strategic challenge of 2048 with a
+              Collatz-inspired, provably-fair economy engine. Learn how
+              the puzzle works, how activity influences volatility and
+              how to evaluate your financial results.
+            </p>
+            <button className="home-guide-cta" onClick={() => navigate('/play')}>
+              START PLAYING <span>→</span>
+            </button>
+          </div>
+
+          <div className="home-guide-block">
+            <span className="eyebrow">01 / GAME MECHANICS</span>
+            <h3>How the 2048 game works</h3>
+            <p>
+              The board is a grid containing numbered tiles and empty cells.
+              Your job is to combine tiles with equal values until you create
+              the 2048 tile. Every decision changes the arrangement of the
+              entire board.
+            </p>
+            <div className="home-guide-cards">
+              <article>
+                <b>01 — Movement</b>
+                <h4>Move in four directions</h4>
+                <p>
+                  Use the arrow keys or swipe on a touchscreen. All tiles
+                  slide in the chosen direction until they reach the edge
+                  or another tile.
+                </p>
+              </article>
+              <article>
+                <b>02 — Merging</b>
+                <h4>Combine equal values</h4>
+                <p>
+                  Two matching tiles combine into one tile with twice
+                  their value. For example, 2 + 2 = 4, 4 + 4 = 8,
+                  8 + 8 = 16 and 16 + 16 = 32.
+                </p>
+              </article>
+              <article>
+                <b>03 — Scoring</b>
+                <h4>Build your score</h4>
+                <p>
+                  Merges add the value of the resulting tile to your score.
+                  Your score, best score and highest tile measure puzzle
+                  progress, not financial profit.
+                </p>
+              </article>
+              <article>
+                <b>04 — Board pressure</b>
+                <h4>Manage limited space</h4>
+                <p>
+                  A valid move can introduce a new tile. As the board fills,
+                  available moves become limited. The game ends when no
+                  valid moves remain.
+                </p>
+              </article>
+            </div>
+          </div>
+
+          <div className="home-guide-block">
+            <span className="eyebrow">02 / PLAYING STRATEGY</span>
+            <h3>How to play intelligently</h3>
+            <p>
+              Reaching 2048 requires more than making individual merges.
+              The strongest approach is to preserve a useful board
+              arrangement and plan several moves ahead.
+            </p>
+            <div className="home-guide-cards">
+              <article>
+                <h4>Keep a corner anchor</h4>
+                <p>
+                  Try to keep your largest tile in one corner. Build
+                  progressively smaller values beside it instead of
+                  moving the largest tile around unnecessarily.
+                </p>
+              </article>
+              <article>
+                <h4>Organise your values</h4>
+                <p>
+                  Keep large tiles in a descending sequence where possible.
+                  This makes it easier to combine neighbouring values
+                  without breaking your arrangement.
+                </p>
+              </article>
+              <article>
+                <h4>Preserve empty cells</h4>
+                <p>
+                  Empty cells give you room to manoeuvre. Avoid unnecessary
+                  moves that scatter tiles or fill the board without
+                  creating useful combinations.
+                </p>
+              </article>
+              <article>
+                <h4>Think beyond the next merge</h4>
+                <p>
+                  Before moving, consider where every tile will end up.
+                  A move that creates one merge may still be harmful if
+                  it blocks two more useful combinations.
+                </p>
+              </article>
+            </div>
+          </div>
+
+          <div className="home-guide-block">
+            <span className="eyebrow">03 / REWARDS</span>
+            <h3>Milestones and Peanut Credits</h3>
+            <p>
+              Tile milestones can award Peanut Credits per game. The
+              current milestone rewards are:
+            </p>
+            <div className="home-guide-rewards">
+              <div><b>16</b><span>+1 credit</span></div>
+              <div><b>32</b><span>+1 credit</span></div>
+              <div><b>64</b><span>+2 credits</span></div>
+              <div><b>128</b><span>+2 credits</span></div>
+              <div><b>256</b><span>+3 credits</span></div>
+              <div><b>512</b><span>+5 credits</span></div>
+              <div><b>1024</b><span>+8 credits</span></div>
+              <div><b>2048</b><span>+15 credits</span></div>
+            </div>
+            <p>
+              Score bonuses can also award credits. Peanut Credits are
+              platform runtime credits, separate from the money in your
+              financial wallet. Economy runtime uses 10 credits for
+              30 seconds.
+            </p>
+          </div>
+
+          <div className="home-guide-block home-guide-economy">
+            <span className="eyebrow">04 / THE ECONOMY ENGINE</span>
+            <h3>How the Collatz economy works</h3>
+            <p>
+              An economy-enabled game links a financial session to its
+              corresponding game session. The engine processes recorded
+              activity in five-second periods. Each completed period can
+              produce a rate and a new compounded balance.
+            </p>
+            <div className="home-guide-cards">
+              <article>
+                <h4>Session allocation</h4>
+                <p>
+                  You select a financial wallet, an allocation amount,
+                  a risk percentage and an ODD or EVEN session position.
+                  The allocation is the starting balance for that session.
+                </p>
+              </article>
+              <article>
+                <h4>Five-second periods</h4>
+                <p>
+                  The engine evaluates activity in five-second intervals.
+                  Recorded moves, merges and Collatz calculations contribute
+                  to the period's activity information.
+                </p>
+              </article>
+              <article>
+                <h4>Merge efficiency</h4>
+                <p>
+                  Merge efficiency and gameplay activity influence the
+                  volatility calculation. This affects the magnitude
+                  of possible movement, not whether the movement must
+                  be positive.
+                </p>
+              </article>
+              <article>
+                <h4>Compounded balance</h4>
+                <p>
+                  A period's rate is applied to the previous balance.
+                  That resulting balance becomes the starting point
+                  for the next period. Inactive periods have a zero
+                  rate and do not change the balance.
+                </p>
+              </article>
+            </div>
+          </div>
+
+          <div className="home-guide-block">
+            <span className="eyebrow">05 / RISK AND FAIRNESS</span>
+            <h3>What your risk setting really means</h3>
+            <p>
+              The selectable risk percentage ranges from 1% to 100%.
+              It represents the maximum absolute rate cap for a period.
+              It is not a guaranteed return, a target profit or a
+              prediction of the next movement.
+            </p>
+            <p>
+              The rate can be positive or negative. A higher cap allows
+              larger possible movements in either direction. Gameplay
+              activity can influence volatility, but productive merges
+              do not guarantee positive rates.
+            </p>
+            <div className="home-guide-warning">
+              <h4>ODD / EVEN is not a profit prediction</h4>
+              <p>
+                Your ODD or EVEN choice is recorded as a session setting.
+                The current economy rate is generated from a symmetric,
+                provably-fair shock calculation. Do not assume that
+                selecting ODD or EVEN predicts whether the balance
+                will increase or decrease.
+              </p>
+            </div>
+            <div className="home-guide-warning">
+              <h4>What provable fairness establishes</h4>
+              <p>
+                The system derives period proofs from committed seed
+                material and recorded session data. When the seed has
+                been revealed and the proof lifecycle is complete,
+                the calculation can be independently checked.
+                Provable fairness makes the calculation verifiable;
+                it does not make the result profitable or predictable.
+              </p>
+            </div>
+          </div>
+
+          <div className="home-guide-block">
+            <span className="eyebrow">06 / PROFITABILITY GUIDE</span>
+            <h3>How to evaluate your financial performance</h3>
+            <p>
+              Profitability must be measured from actual settled balances,
+              not from a temporary increase during a live session.
+              Understand these calculations before evaluating a strategy.
+            </p>
+            <div className="home-guide-formula">
+              <span>NET RESULT</span>
+              <strong>Final settled balance − Initial allocation</strong>
+            </div>
+            <div className="home-guide-formula">
+              <span>PERCENTAGE RETURN</span>
+              <strong>(Net result ÷ Initial allocation) × 100</strong>
+            </div>
+            <div className="home-guide-cards">
+              <article>
+                <h4>1. Understand compounding</h4>
+                <p>
+                  Percentage gains and losses apply to the changing
+                  balance. A 10% gain followed by a 10% loss leaves
+                  99% of the original balance, not 100%.
+                </p>
+              </article>
+              <article>
+                <h4>2. Don't chase volatility</h4>
+                <p>
+                  Higher volatility increases the possible size of
+                  both gains and losses. It does not create a reliable
+                  advantage or guarantee a higher final balance.
+                </p>
+              </article>
+              <article>
+                <h4>3. Review settled sessions</h4>
+                <p>
+                  Compare total allocations with total final balances.
+                  Review average and median returns, losing-session
+                  frequency and the largest drawdown.
+                </p>
+              </article>
+              <article>
+                <h4>4. Include actual costs</h4>
+                <p>
+                  Keep financial-wallet returns separate from Peanut
+                  Credit consumption. If credits were purchased with
+                  money, include the actual purchase cost when
+                  calculating overall net results.
+                </p>
+              </article>
+              <article>
+                <h4>5. Protect your capital</h4>
+                <p>
+                  A period rate cap does not guarantee that a whole
+                  session is safe. Never use essential living funds
+                  or borrowed money, and do not chase losses.
+                </p>
+              </article>
+              <article>
+                <h4>6. Measure a meaningful sample</h4>
+                <p>
+                  One winning session is not evidence of a profitable
+                  strategy. Examine many completed sessions before
+                  drawing conclusions about performance.
+                </p>
+              </article>
+            </div>
+            <div className="home-guide-warning">
+              <h4>The mathematics: zero expected rate is not guaranteed profit</h4>
+              <p>
+                The current rate model targets approximately zero
+                arithmetic expected rate before compounding through
+                symmetric shocks. This is not a positive expected-return
+                strategy. Repeated percentage changes can produce a
+                negative geometric growth rate because volatility can
+                erode the balance over time.
+              </p>
+              <p>
+                You can lose part or all of the allocated amount.
+                There is no guaranteed winning sequence, risk setting
+                or gameplay technique.
+              </p>
+            </div>
+          </div>
+
+          <div className="home-guide-block">
+            <span className="eyebrow">07 / REVIEW YOUR PERFORMANCE</span>
+            <h3>Your session review checklist</h3>
+            <ol className="home-guide-checklist">
+              <li>Record the initial allocation and selected risk cap.</li>
+              <li>Monitor live balance and period-by-period movement.</li>
+              <li>Review moves, merges and inactive periods.</li>
+              <li>Wait until the economy session has settled.</li>
+              <li>Compare the final balance with the original allocation.</li>
+              <li>Review results across multiple completed sessions.</li>
+            </ol>
+            <p>
+              Use the Economy page to monitor your session and Game
+              Explorer to inspect recorded activity and performance.
+            </p>
+          </div>
+
+          <div className="home-guide-ending">
+            <span className="eyebrow">YOUR NEXT MOVE</span>
+            <h3>Play with a plan. Understand every risk.</h3>
+            <p>
+              Build your 2048 strategy, follow your progress and make
+              financial decisions only when you understand the possible
+              outcomes.
+            </p>
+            <button className="home-guide-cta" onClick={() => navigate('/play')}>
+              PLAY DRISSNOW <span>→</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {route === '/' && (
       <section className="bottom-grid">
         <div className="info-card">
           <div className="info-icon">✦</div>
@@ -1454,6 +1974,25 @@ function handleSignedOut() {
         </>
       ) : (
         <>
+          <div className="visible-trading-position">
+            <span className="trading-position-label">TRADING POSITION</span>
+            <fieldset className="trading-position-fieldset" disabled={investmentLoading}>
+              <legend>Trading position</legend>
+              <label>
+                <input type="radio" name="trading-position" value="odd"
+                  checked={tradingPosition === 'odd'}
+                  onChange={() => setTradingPosition('odd')} />
+                ODD
+              </label>
+              <label>
+                <input type="radio" name="trading-position" value="even"
+                  checked={tradingPosition === 'even'}
+                  onChange={() => setTradingPosition('even')} />
+                EVEN
+              </label>
+            </fieldset>
+          </div>
+
           <div className="investment-wallet-advanced-row">
             <div className="investment-wallet-select-field">
               <label htmlFor="investment-wallet">SELECT WALLET</label>
@@ -1515,24 +2054,6 @@ function handleSignedOut() {
           </div>
           </div>
 
-          <div className="visible-trading-position">
-            <span className="trading-position-label">TRADING POSITION</span>
-            <fieldset className="trading-position-fieldset" disabled={investmentLoading}>
-              <legend>Trading position</legend>
-              <label>
-                <input type="radio" name="trading-position" value="odd"
-                  checked={tradingPosition === 'odd'}
-                  onChange={() => setTradingPosition('odd')} />
-                ODD
-              </label>
-              <label>
-                <input type="radio" name="trading-position" value="even"
-                  checked={tradingPosition === 'even'}
-                  onChange={() => setTradingPosition('even')} />
-                EVEN
-              </label>
-            </fieldset>
-          </div>
 
 
           <section className="investment-quick-risk">

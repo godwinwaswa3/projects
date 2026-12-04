@@ -189,6 +189,28 @@ export function getWalletTransactions(walletId, limit = 50) {
   return apiRequest(`/api/wallet/transactions?${params.toString()}`)
 }
 
+// DRISSNOW NATIVE TOKEN (DRN)
+
+export function getNativeWallet(walletType = 'demo') {
+  const params = new URLSearchParams({
+    wallet_type: walletType
+  })
+  return apiRequest(`/api/wallet/native?${params.toString()}`)
+}
+
+export function getNativeWalletTransactions(
+  walletType = 'demo',
+  page = 1,
+  limit = 20
+) {
+  const params = new URLSearchParams({
+    wallet_type: walletType,
+    page: String(page),
+    limit: String(limit)
+  })
+  return apiRequest(`/api/wallet/native/transactions?${params.toString()}`)
+}
+
 // PEANUT CREDITS
 
 export function getCredits() {
@@ -208,10 +230,10 @@ export function redeemCreditCode(code) {
   })
 }
 
-export function claimMilestone(value) {
+export function claimMilestone(value, gameSessionId) {
   return apiRequest('/api/credits/milestones', {
     method: 'POST',
-    body: JSON.stringify({ value })
+    body: JSON.stringify({ value, gameSessionId })
   })
 }
 
@@ -366,6 +388,25 @@ export function getAdminGameExplorerSession(sessionId) {
   )
 }
 
+
+export function getAdminTreasury() {
+  return apiRequest('/api/game-explorer/admin/treasury')
+}
+
+export function configureAdminTreasuryWallet(currency, walletType) {
+  return apiRequest('/api/game-explorer/admin/treasury/wallet', {
+    method: 'POST',
+    body: JSON.stringify({ currency, walletType })
+  })
+}
+
+export function createAdminTreasuryAdjustment(payload) {
+  return apiRequest('/api/game-explorer/admin/treasury/adjustment', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  })
+}
+
 // GAME EXPLORER
 
 export function getGameExplorerOverview() {
@@ -442,4 +483,11 @@ export function startProvablyFairGameSession(
       riskPercent
     })
   });
+}
+
+
+export function getGameSessionOutcomes(sessionId) {
+  return apiRequest(
+    `/api/credits/game/${encodeURIComponent(sessionId)}/outcomes`
+  )
 }

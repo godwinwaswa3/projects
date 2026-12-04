@@ -560,4 +560,109 @@ router.get('/transactions', async (req, res) => {
   }
 });
 
+
+router.get('/native', async (req, res) => {
+  const walletType = String(req.query.wallet_type || 'demo').toLowerCase();
+
+  if (!['demo', 'real'].includes(walletType)) {
+    return res.status(400).json({ success: false, message: 'wallet_type must be demo or real' });
+  }
+
+  try {
+    const [walletRows] = await pool.execute(
+      "SELECT id, balance, created_at, updated_at FROM native_token_wallets WHERE player_id = ? AND wallet_type = ? LIMIT 1",
+      [req.playerId, walletType]
+    );
+
+    const [poolRows] = await pool.execute(
+      "SELECT kes_reserve, drn_reserve FROM network_liquidity_pools WHERE wallet_type = ? AND quote_currency = 'KES' LIMIT 1",
+      [walletType]
+    );
+
+    const [configRows] = await pool.execute(
+      "SELECT symbol, name, max_supply, total_minted, total_burned FROM native_token_config WHERE id = 1"
+    );
+
+    const [economyRows] = await pool.execute(
+      "SELECT current_demo_gas_price, current_real_gas_price FROM network_economy_config WHERE id = 1"
+    );
+
+    const wallet = walletRows[0] || null;
+    const poolRow = poolRows[0] || {};
+    const config = configRows[0] || {};
+    const economy = economyRows[0] || {};
+
+    const poolKes = Number(poolRow.kes_reserve || 0);
+    const poolDrn = Number(poolRow.drn_reserve || 0);
+    const priceKes = poolKes > 0 && poolDrn > 0 ? poolKes / poolDrn : null;
+
+    return res.json({
+      success: true,
+      wallet: {
+        id: wallet?.id || null,
+        wallet_type: walletType,
+        balance: wallet?.balance || '0.00000000',
+        symbol: config.symbol || 'DRN',
+        name: config.name || 'DrissNow Network Token'
+      },
+      market: {
+        quote_currency: 'KES',
+        price_kes: priceKes,
+        price_status: priceKes === null ? 'unpriced_pool' : 'priced',
+        pool_kes_reserve: poolRow.kes_reserve || '0.00',
+        pool_drn_reserve: poolRow.drn_reserve || '0.00000000',
+        gas_price_drn_per_second: walletType === 'demo'
+          ? economy.current_demo_gas_price || '0.01000000'
+          : economy.current_real_gas_price || '0.01000000'
+      },
+      supply: {
+        max_supply: config.max_supply || '0',
+        total_minted: config.total_minted || '0',
+        total_burned: config.total_burned || '0'
+      }
+    });
+  } catch (err) {
+    console.error('Native wallet balance error:', err);
+    return res.status(500).json({ success: false, message: 'Could not retrieve native-token wallet' });
+  }
+});
+
+router.get('/native/transactions', async (req, res) => {
+  const walletType = String(req.query.wallet_type || 'demo').toLowerCase();
+
+  if (!['demo', 'real'].includes(walletType)) {
+    return res.status(400).json({ success: false, message: 'wallet_type must be demo or real' });
+  }
+
+  const requestedPage = Number.parseInt(req.query.page, 10);
+  const requestedLimit = Number.parseInt(req.query.limit, 10);
+  const page = Number.isInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
+  const limit = Number.isInteger(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 100) : 20;
+  const offset = (page - 1) * limit;
+
+  try {
+    const [countRows] = await pool.execute(
+      "SELECT COUNT(*) AS total FROM native_token_transactions WHERE player_id = ? AND wallet_type = ?",
+      [req.playerId, walletType]
+    );
+
+    const [transactions] = await pool.execute(
+      "SELECT id, entry_type, amount, balance_before, balance_after, reference_id, description, created_at FROM native_token_transactions WHERE player_id = ? AND wallet_type = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+      [req.playerId, walletType, limit, offset]
+    );
+
+    const total = Number(countRows[0]?.total || 0);
+
+    return res.json({
+      success: true,
+      wallet_type: walletType,
+      transactions,
+      pagination: { page, limit, total, pages: Math.ceil(total / limit) }
+    });
+  } catch (err) {
+    console.error('Native wallet transaction history error:', err);
+    return res.status(500).json({ success: false, message: 'Could not retrieve native-token transactions' });
+  }
+});
+
 module.exports = router;

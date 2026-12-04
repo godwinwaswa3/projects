@@ -4,7 +4,9 @@ import {
   createWallet,
   getWalletTransactions,
   depositRealWallet,
-  transferWallet
+  transferWallet,
+  getNativeWallet,
+  getNativeWalletTransactions
 } from '../api/api'
 
 export default function FinancialWallet() {
@@ -24,6 +26,11 @@ export default function FinancialWallet() {
   const [transferMessage, setTransferMessage] = useState('')
   const [transactionFilter, setTransactionFilter] = useState('all')
   const [transactionSearch, setTransactionSearch] = useState('')
+  const [nativeWalletType, setNativeWalletType] = useState('demo')
+  const [nativeData, setNativeData] = useState(null)
+  const [nativeTransactions, setNativeTransactions] = useState([])
+  const [nativeLoading, setNativeLoading] = useState(true)
+  const [nativeError, setNativeError] = useState('')
 
   const realWallets = wallets.filter(
     wallet => wallet.wallet_type === 'real' && wallet.status === 'active'
@@ -113,6 +120,50 @@ export default function FinancialWallet() {
       cancelled = true
     }
   }, [selectedId])
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadNativeWallet() {
+      setNativeLoading(true);
+      setNativeError('');
+
+      try {
+        const [walletResponse, transactionResponse] = await Promise.all([
+          getNativeWallet(nativeWalletType),
+          getNativeWalletTransactions(nativeWalletType, 1, 20)
+        ]);
+
+        if (cancelled) return;
+
+        setNativeData(walletResponse.wallet || walletResponse.data?.wallet
+          ? {
+              wallet: walletResponse.wallet || walletResponse.data?.wallet,
+              market: walletResponse.market || walletResponse.data?.market,
+              supply: walletResponse.supply || walletResponse.data?.supply
+            }
+          : walletResponse.data || null
+        );
+
+        setNativeTransactions(
+          transactionResponse.transactions ||
+          transactionResponse.data?.transactions || []
+        );
+      } catch (err) {
+        if (!cancelled) {
+          setNativeError(err.message || 'Unable to load DRN wallet.');
+        }
+      } finally {
+        if (!cancelled) setNativeLoading(false);
+      }
+    }
+
+    loadNativeWallet();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [nativeWalletType]);
 
   async function handleCreate(event) {
     event.preventDefault()
@@ -277,6 +328,169 @@ export default function FinancialWallet() {
           </button>
         ))}
       </div>
+
+      <section style={{
+        border: '1px solid rgba(128,128,128,.3)',
+        borderRadius: 14,
+        padding: 18,
+        margin: '24px 0',
+        background: 'rgba(45,145,125,.06)'
+      }}>
+        <div style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 12
+        }}>
+          <div>
+            <h3 style={{ margin: 0 }}>DrissNow Network Token</h3>
+            <small style={{ opacity: .65 }}>Native asset · DRN</small>
+          </div>
+
+          <select
+            value={nativeWalletType}
+            onChange={event => setNativeWalletType(event.target.value)}
+            aria-label="DRN wallet environment"
+            style={{ padding: 10, borderRadius: 8 }}
+          >
+            <option value="demo">DEMO DRN</option>
+            <option value="real">REAL DRN</option>
+          </select>
+        </div>
+
+        {nativeLoading && <p>Loading DRN wallet...</p>}
+
+        {nativeError && (
+          <p role="alert" style={{ color: '#e66' }}>{nativeError}</p>
+        )}
+
+        {!nativeLoading && nativeData && (
+          <>
+            <div style={{
+              margin: '18px 0',
+              padding: 16,
+              borderRadius: 12,
+              background: 'rgba(45,145,125,.10)'
+            }}>
+              <small style={{ opacity: .7 }}>Available DRN balance</small>
+              <div style={{
+                fontSize: 30,
+                fontWeight: 800,
+                marginTop: 5,
+                overflowWrap: 'anywhere'
+              }}>
+                {Number(nativeData.wallet?.balance || 0).toLocaleString('en-KE', {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 8
+                })} DRN
+              </div>
+              <small style={{ opacity: .65 }}>
+                {nativeData.wallet?.wallet_type?.toUpperCase()} wallet
+              </small>
+            </div>
+
+            <div style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))',
+              gap: 12
+            }}>
+              <div>
+                <small style={{ opacity: .65 }}>DRN market price</small>
+                <div style={{ fontWeight: 700 }}>
+                  {nativeData.market?.price_kes == null
+                    ? 'Not priced'
+                    : 'KSh ' + Number(nativeData.market.price_kes).toLocaleString('en-KE', {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 8
+                      })}
+                </div>
+                <small style={{ opacity: .6 }}>
+                  {nativeData.market?.price_status === 'priced'
+                    ? 'Pool-derived indicative price'
+                    : 'Liquidity pool not yet priced'}
+                </small>
+              </div>
+
+              <div>
+                <small style={{ opacity: .65 }}>Network gas rate</small>
+                <div style={{ fontWeight: 700 }}>
+                  {Number(nativeData.market?.gas_price_drn_per_second || 0).toFixed(8)} DRN/s
+                </div>
+              </div>
+
+              <div>
+                <small style={{ opacity: .65 }}>Total minted</small>
+                <div style={{ fontWeight: 700 }}>
+                  {Number(nativeData.supply?.total_minted || 0).toLocaleString('en-KE')} DRN
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+
+        {!nativeLoading && !nativeError && nativeTransactions.length === 0 && (
+          <p style={{ opacity: .65, marginBottom: 0 }}>
+            No DRN transactions in this wallet yet.
+          </p>
+        )}
+
+        {nativeTransactions.length > 0 && (
+          <div style={{ marginTop: 22 }}>
+            <h4 style={{ marginBottom: 8 }}>DRN transaction history</h4>
+            {nativeTransactions.map((tx, index) => {
+              const incoming = [
+                'transfer_in',
+                'session_issuance',
+                'admin_credit',
+                'pool_buy'
+              ].includes(tx.entry_type);
+
+              return (
+                <div
+                  key={tx.id || index}
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    padding: '12px 2px',
+                    borderBottom: '1px solid rgba(128,128,128,.18)'
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <strong>{String(tx.entry_type || 'transaction').replaceAll('_', ' ').toUpperCase()}</strong>
+                    <small style={{
+                      display: 'block',
+                      opacity: .6,
+                      marginTop: 4,
+                      overflowWrap: 'anywhere'
+                    }}>
+                      {tx.description || tx.reference_id || ''}
+                    </small>
+                    <small style={{ display: 'block', opacity: .55, marginTop: 3 }}>
+                      {tx.created_at || ''}
+                    </small>
+                  </div>
+                  <strong style={{
+                    flexShrink: 0,
+                    color: incoming ? '#218b79' : '#d58b45'
+                  }}>
+                    {incoming ? '+' : '−'}
+                    {Number(tx.amount || 0).toLocaleString('en-KE', {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 8
+                    })} DRN
+                  </strong>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <p style={{ fontSize: 11, opacity: .55, marginBottom: 0 }}>
+          DRN is separate from your KES wallet. The displayed KES price is indicative and depends on available pool reserves.
+        </p>
+      </section>
 
       {loading && <p>Loading wallets...</p>}
 

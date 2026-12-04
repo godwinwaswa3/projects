@@ -1,4 +1,6 @@
 import CollatzRateVisualizer from './CollatzRateVisualizer'
+import GameExplorerVisuals from './GameExplorerVisuals'
+import './GameExplorer.css'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Line } from 'react-chartjs-2'
 import {
@@ -14,7 +16,8 @@ import {
 import {
   getEconomyConfig,
   getCurrentEconomy,
-  getCollatzRateState
+  getCollatzRateState,
+  getGameExplorerSession
 } from '../api/api'
 
 ChartJS.register(
@@ -50,6 +53,9 @@ function formatTime(seconds) {
 function EconomyPanel() {
   const [config, setConfig] = useState(null)
   const [session, setSession] = useState(null)
+  const [gameAnalytics, setGameAnalytics] = useState(null)
+  const [gameAnalyticsLoading, setGameAnalyticsLoading] = useState(false)
+  const [gameAnalyticsError, setGameAnalyticsError] = useState('')
   const [collatzPeriods, setCollatzPeriods] = useState([])
 
   const [loading, setLoading] = useState(true)
@@ -57,6 +63,34 @@ function EconomyPanel() {
   const [remaining, setRemaining] = useState(0)
 
   const refreshingRef = useRef(false)
+
+  async function toggleGameAnalytics() {
+    if (gameAnalytics) {
+      setGameAnalytics(null)
+      setGameAnalyticsError('')
+      return
+    }
+
+    if (!session?.gameSessionId) {
+      setGameAnalyticsError('This economy session has no linked game session.')
+      return
+    }
+
+    setGameAnalyticsLoading(true)
+    setGameAnalyticsError('')
+
+    try {
+      const response = await getGameExplorerSession(session.gameSessionId)
+      if (!response?.session) {
+        throw new Error('No game analytics were returned for this session.')
+      }
+      setGameAnalytics(response.session)
+    } catch (err) {
+      setGameAnalyticsError(err.message || 'Unable to load game analytics.')
+    } finally {
+      setGameAnalyticsLoading(false)
+    }
+  }
 
   const loadCollatzHistory = useCallback(async (sessionId) => {
     try {
@@ -280,19 +314,14 @@ function EconomyPanel() {
 
       <div className="economy-header">
 
-        <div>
+        <div className="economy-header-title">
           <span className="eyebrow">FINANCIAL GROWTH</span>
-          <h2>
-  {session?.interestMode === 'collatz'
-    ? 'Collatz Economy Engine'
-    : 'Credit Economy'}
-</h2>
-
-        {session?.interestMode === 'collatz' && session?.status === 'active' && (
-          <CollatzRateVisualizer sessionId={session.sessionId} />
-        )}
+          <h2 className={session?.interestMode === 'collatz' ? 'collatz-economy-title' : ''}>
+            {session?.interestMode === 'collatz'
+              ? 'Collatz Economy Engine'
+              : 'Credit Economy'}
+          </h2>
         </div>
-
 
         <button
           className="economy-refresh"
@@ -303,6 +332,10 @@ function EconomyPanel() {
         </button>
 
       </div>
+
+      {session?.interestMode === 'collatz' && session?.status === 'active' && (
+        <CollatzRateVisualizer sessionId={session.sessionId} />
+      )}
 
       {loading && !session && (
         <div className="economy-loading">
@@ -338,14 +371,13 @@ function EconomyPanel() {
         <>
 
           <div className="economy-session-details">
-            <div style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap'}}>
-              <div style={{display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap'}}>
-                <span>ECONOMY SESSION ID</span>
-                <strong>{session.sessionId}</strong>
-                <span style={{
-                  color: profitLoss > 0 ? '#22c55e' : profitLoss < 0 ? '#ef4444' : '#cbd5e1',
-                  fontWeight: 700
-                }}>
+            <div className="economy-session-summary">
+              <div className="economy-session-summary-main">
+                <div className="economy-session-identity">
+                  <span className="economy-session-label">ECONOMY SESSION ID</span>
+                  <strong className="economy-session-number">{session.sessionId}</strong>
+                </div>
+                <span className={`economy-session-result ${profitLoss > 0 ? 'is-profit' : profitLoss < 0 ? 'is-loss' : 'is-neutral'}`}>
                   {profitLoss > 0
                     ? `Profit: +${formatMoney(profitLoss)}`
                     : profitLoss < 0
@@ -354,24 +386,68 @@ function EconomyPanel() {
                 </span>
               </div>
 
-              <span style={{
-                padding: '5px 11px',
-                borderRadius: '999px',
-                fontSize: '12px',
-                fontWeight: 700,
-                background: active ? 'rgba(34,197,94,0.16)' : 'rgba(148,163,184,0.18)',
-                color: active ? '#4ade80' : '#cbd5e1',
-                border: `1px solid ${active ? '#22c55e' : '#64748b'}`
-              }}>
-                {(session.status || 'unknown').toUpperCase()}
-              </span>
+              <div className="economy-session-summary-actions">
+                <span className={`economy-session-status ${active ? 'is-active' : 'is-settled'}`}>
+                  {(session.status || 'unknown').toUpperCase()}
+                </span>
+                <button
+                  type="button"
+                  className="gx-refresh economy-session-explore"
+                  onClick={toggleGameAnalytics}
+                  disabled={!session.gameSessionId || gameAnalyticsLoading}
+                >
+                  {gameAnalyticsLoading ? 'Loading stats...' :
+                    gameAnalytics ? 'Close Stats' : 'Explore Game Stats'}
+                </button>
+              </div>
             </div>
 
-            <div style={{display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginTop: '10px'}}>
-              
-              <strong>{session.gameSessionId ?? ''}</strong>
+            <div className="economy-linked-game-session">
+              <span>LINKED GAME SESSION</span>
+              <strong>{session.gameSessionId ?? 'Not linked'}</strong>
             </div>
           </div>
+
+          {gameAnalyticsError && (
+            <div className="economy-error">{gameAnalyticsError}</div>
+          )}
+
+          {gameAnalyticsLoading && (
+            <div className="economy-loading">Loading game analytics...</div>
+          )}
+
+          {gameAnalytics && (
+            <div
+              className="economy-game-modal-backdrop"
+              onClick={() => setGameAnalytics(null)}
+            >
+              <section
+                className="economy-game-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="economy-game-modal-title"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <header className="economy-game-modal-header">
+                  <div>
+                    <h3 id="economy-game-modal-title">Game session analytics</h3>
+                    <span>Gameplay data linked to this economy session</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="economy-game-modal-close"
+                    aria-label="Close game analytics"
+                    onClick={() => setGameAnalytics(null)}
+                  >
+                    ×
+                  </button>
+                </header>
+                <div className="economy-game-modal-content">
+                  <GameExplorerVisuals session={gameAnalytics} />
+                </div>
+              </section>
+            </div>
+          )}
 
           <div className="economy-chart-section">
 
