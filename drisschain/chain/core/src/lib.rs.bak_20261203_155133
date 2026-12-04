@@ -1,0 +1,239 @@
+#![forbid(unsafe_code)]
+
+// DrissChain native contract execution foundation.
+// No external dependencies.
+
+use std::collections::BTreeMap;
+
+pub type Amount = u128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AccountId(pub [u8; 32]);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContractError {
+    InvalidAmount,
+    InvalidReceiver,
+    AccountAlreadyExists,
+    AccountNotFound,
+    InsufficientBalance,
+    BalanceOverflow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferEvent {
+    pub sender: AccountId,
+    pub receiver: AccountId,
+    pub amount: Amount,
+}
+
+#[derive(Default)]
+pub struct ChainState {
+    balances: BTreeMap<AccountId, Amount>,
+}
+
+impl ChainState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn create_account(
+        &mut self,
+        account: AccountId,
+        initial_balance: Amount,
+    ) -> Result<(), ContractError> {
+        if self.balances.contains_key(&account) {
+            return Err(ContractError::AccountAlreadyExists);
+        }
+
+        self.balances.insert(account, initial_balance);
+        Ok(())
+    }
+
+    pub fn balance_of(&self, account: &AccountId) -> Option<Amount> {
+        self.balances.get(account).copied()
+    }
+
+    fn set_balance(&mut self, account: AccountId, amount: Amount) {
+        self.balances.insert(account, amount);
+    }
+}
+
+pub trait NativeContract {
+    type Call;
+    type Output;
+
+    fn execute(
+        &self,
+        state: &mut ChainState,
+        call: Self::Call,
+    ) -> Result<Self::Output, ContractError>;
+}
+
+pub struct WalletContract;
+
+pub enum WalletCall {
+    Transfer {
+        sender: AccountId,
+        receiver: AccountId,
+        amount: Amount,
+    },
+}
+
+impl NativeContract for WalletContract {
+    type Call = WalletCall;
+    type Output = TransferEvent;
+
+    fn execute(
+        &self,
+        state: &mut ChainState,
+        call: WalletCall,
+    ) -> Result<TransferEvent, ContractError> {
+        match call {
+            WalletCall::Transfer {
+                sender,
+                receiver,
+                amount,
+            } => {
+                if amount == 0 {
+                    return Err(ContractError::InvalidAmount);
+                }
+
+                if sender == receiver {
+                    return Err(ContractError::InvalidReceiver);
+                }
+
+                let sender_balance = state
+                    .balance_of(&sender)
+                    .ok_or(ContractError::AccountNotFound)?;
+
+                let receiver_balance = state
+                    .balance_of(&receiver)
+                    .ok_or(ContractError::AccountNotFound)?;
+
+                let new_sender_balance = sender_balance
+                    .checked_sub(amount)
+                    .ok_or(ContractError::InsufficientBalance)?;
+
+                let new_receiver_balance = receiver_balance
+                    .checked_add(amount)
+                    .ok_or(ContractError::BalanceOverflow)?;
+
+                // Apply changes only after every validation succeeds.
+                state.set_balance(sender, new_sender_balance);
+                state.set_balance(receiver, new_receiver_balance);
+
+                Ok(TransferEvent {
+                    sender,
+                    receiver,
+                    amount,
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(id: u8) -> AccountId {
+        AccountId([id; 32])
+    }
+
+    fn setup() -> (ChainState, AccountId, AccountId) {
+        let mut state = ChainState::new();
+        let alice = account(1);
+        let bob = account(2);
+
+        state.create_account(alice, 1_000).unwrap();
+        state.create_account(bob, 200).unwrap();
+
+        (state, alice, bob)
+    }
+
+    #[test]
+    fn successful_transfer() {
+        let (mut state, alice, bob) = setup();
+
+        let result = WalletContract.execute(
+            &mut state,
+            WalletCall::Transfer {
+                sender: alice,
+                receiver: bob,
+                amount: 300,
+            },
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(state.balance_of(&alice), Some(700));
+        assert_eq!(state.balance_of(&bob), Some(500));
+    }
+
+    #[test]
+    fn insufficient_balance_changes_nothing() {
+        let (mut state, alice, bob) = setup();
+
+        let result = WalletContract.execute(
+            &mut state,
+            WalletCall::Transfer {
+                sender: alice,
+                receiver: bob,
+                amount: 2_000,
+            },
+        );
+
+        assert_eq!(result, Err(ContractError::InsufficientBalance));
+        assert_eq!(state.balance_of(&alice), Some(1_000));
+        assert_eq!(state.balance_of(&bob), Some(200));
+    }
+
+    #[test]
+    fn zero_amount_is_rejected() {
+        let (mut state, alice, bob) = setup();
+
+        let result = WalletContract.execute(
+            &mut state,
+            WalletCall::Transfer {
+                sender: alice,
+                receiver: bob,
+                amount: 0,
+            },
+        );
+
+        assert_eq!(result, Err(ContractError::InvalidAmount));
+    }
+
+    #[test]
+    fn duplicate_accounts_are_rejected() {
+        let (mut state, alice, _) = setup();
+
+        assert_eq!(
+            state.create_account(alice, 500),
+            Err(ContractError::AccountAlreadyExists)
+        );
+    }
+
+    #[test]
+    fn recipient_overflow_is_rejected_atomically() {
+        let mut state = ChainState::new();
+        let alice = account(1);
+        let bob = account(2);
+
+        state.create_account(alice, 100).unwrap();
+        state.create_account(bob, Amount::MAX).unwrap();
+
+        let result = WalletContract.execute(
+            &mut state,
+            WalletCall::Transfer {
+                sender: alice,
+                receiver: bob,
+                amount: 1,
+            },
+        );
+
+        assert_eq!(result, Err(ContractError::BalanceOverflow));
+        assert_eq!(state.balance_of(&alice), Some(100));
+        assert_eq!(state.balance_of(&bob), Some(Amount::MAX));
+    }
+}
