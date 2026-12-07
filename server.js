@@ -11,6 +11,7 @@ const walletRoutes = require('./src/routes/wallet');
 const featureRoutes = require('./src/routes/feature-api-routes');
 const gameExplorerRoutes = require('./src/routes/game-explorer');
 const { startCollatzWorker } = require('./src/services/collatz-worker');
+const { startDrnMarketWorker } = require('./src/services/drn-market-worker');
 
 const app = express();
 
@@ -59,6 +60,7 @@ app.get('/health', (req, res) => {
 // START BACKEND
 // ===============================
 startCollatzWorker();
+startDrnMarketWorker();
 
 const PORT = 3000;
 

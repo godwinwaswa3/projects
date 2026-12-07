@@ -1114,6 +1114,367 @@ router.post('/native/swap', async (req, res) => {
   }
 });
 
+
+// BACKED DRN INVENTORY — separate from native_token_wallets.
+router.get('/backed-drn', async (req, res) => {
+  const walletType = String(req.query.wallet_type || 'demo').toLowerCase();
+
+  if (!['demo', 'real'].includes(walletType)) {
+    return res.status(400).json({
+      success: false, message: 'wallet_type must be demo or real'
+    });
+  }
+
+  try {
+    const [inventoryRows] = await pool.execute(
+      `SELECT drn_balance, cost_basis_remaining, active_game_session_id
+       FROM player_drn_inventory
+       WHERE player_id = ? AND wallet_type = ? AND currency = 'KES'
+       LIMIT 1`,
+      [req.playerId, walletType]
+    );
+
+    const [poolRows] = await pool.execute(
+      `SELECT kes_reserve, drn_reserve
+       FROM network_liquidity_pools
+       WHERE wallet_type = ? AND quote_currency = 'KES'
+       LIMIT 1`,
+      [walletType]
+    );
+
+    const [transactions] = await pool.execute(
+      `SELECT id, game_session_id, entry_type, amount,
+              balance_before, balance_after,
+              cost_basis_before, cost_basis_after,
+              cost_basis_change, reference_id, description, created_at
+       FROM player_drn_inventory_transactions
+       WHERE player_id = ? AND wallet_type = ? AND currency = 'KES'
+       ORDER BY id DESC
+       LIMIT 30`,
+      [req.playerId, walletType]
+    );
+
+    const inventory = inventoryRows[0] || {
+      drn_balance: '0.00000000',
+      cost_basis_remaining: '0.00',
+      active_game_session_id: null
+    };
+    const market = poolRows[0] || null;
+
+    return res.json({
+      success: true,
+      inventory,
+      market,
+      transactions
+    });
+  } catch (err) {
+    console.error('Backed DRN inventory error:', err);
+    return res.status(500).json({
+      success: false, message: 'Could not retrieve backed DRN inventory'
+    });
+  }
+});
+
+router.post('/backed-drn/sell', async (req, res) => {
+  const walletId = String(req.body?.wallet_id || '').trim();
+  const idempotencyKey = String(req.body?.idempotency_key || '').trim();
+  const amountText = String(req.body?.amount ?? '').trim();
+
+  const parseUnits = (value, decimals) => {
+    const text = String(value ?? '').trim();
+
+    if (!/^\d{1,16}(?:\.\d+)?$/.test(text)) return null;
+
+    const [whole, fraction = ''] = text.split('.');
+    const normalizedFraction = fraction.slice(0, decimals);
+
+    return BigInt(whole) * (10n ** BigInt(decimals)) +
+      BigInt((normalizedFraction + '0'.repeat(decimals)).slice(0, decimals));
+  };
+
+  const formatUnits = (value, decimals) => {
+    const scale = 10n ** BigInt(decimals);
+    return `${value / scale}.${String(value % scale).padStart(decimals, '0')}`;
+  };
+
+  if (!walletId || !idempotencyKey || idempotencyKey.length > 80) {
+    return res.status(400).json({
+      success: false,
+      message: 'A wallet_id and unique idempotency_key (maximum 80 characters) are required'
+    });
+  }
+
+  const drnInput = parseUnits(amountText, 8);
+  if (drnInput === null || drnInput <= 0n) {
+    return res.status(400).json({
+      success: false,
+      message: 'Enter a valid positive DRN amount'
+    });
+  }
+
+  const referenceId = `backed_drn_sale:${idempotencyKey}`;
+  const connection = await pool.getConnection();
+  let transactionStarted = false;
+
+  const fail = (status, message) => {
+    const error = new Error(message);
+    error.status = status;
+    throw error;
+  };
+
+  try {
+    await connection.beginTransaction();
+    transactionStarted = true;
+
+    // Resolve wallet ownership and environment before locking market state.
+    const [identityRows] = await connection.execute(
+      `SELECT wallet_type
+       FROM player_wallets
+       WHERE id = ? AND player_id = ? AND currency = 'KES'
+       LIMIT 1`,
+      [walletId, req.playerId]
+    );
+
+    if (!identityRows.length) fail(404, 'KES wallet not found');
+
+    const walletType = identityRows[0].wallet_type;
+    if (!['demo', 'real'].includes(walletType)) {
+      fail(400, 'Invalid wallet type');
+    }
+
+    // Consistent lock order: pool, KES wallet, then backed inventory.
+    const [poolRows] = await connection.execute(
+      `SELECT kes_reserve, drn_reserve
+       FROM network_liquidity_pools
+       WHERE wallet_type = ? AND quote_currency = 'KES'
+       FOR UPDATE`,
+      [walletType]
+    );
+
+    if (!poolRows.length) fail(409, 'The DRN/KES pool is not configured');
+
+    const [walletRows] = await connection.execute(
+      `SELECT id, wallet_type, balance, currency, status
+       FROM player_wallets
+       WHERE id = ? AND player_id = ?
+       FOR UPDATE`,
+      [walletId, req.playerId]
+    );
+
+    if (!walletRows.length ||
+        walletRows[0].wallet_type !== walletType ||
+        walletRows[0].currency !== 'KES' ||
+        walletRows[0].status !== 'active') {
+      fail(404, 'Active KES wallet not found');
+    }
+
+    const [inventoryRows] = await connection.execute(
+      `SELECT id, drn_balance, cost_basis_remaining,
+              active_game_session_id
+       FROM player_drn_inventory
+       WHERE player_id = ? AND wallet_type = ? AND currency = 'KES'
+       FOR UPDATE`,
+      [req.playerId, walletType]
+    );
+
+    if (!inventoryRows.length) fail(400, 'No backed DRN inventory is available');
+
+    const inventory = inventoryRows[0];
+    if (inventory.active_game_session_id) {
+      fail(409, 'Backed DRN is reserved by an active game and cannot be sold yet');
+    }
+
+    const [duplicateRows] = await connection.execute(
+      `SELECT id
+       FROM player_drn_inventory_transactions
+       WHERE reference_id = ?
+       LIMIT 1`,
+      [referenceId]
+    );
+
+    if (duplicateRows.length) {
+      fail(409, 'This backed DRN sale has already been processed');
+    }
+
+    const kesBefore = parseUnits(poolRows[0].kes_reserve, 2);
+    const drnBefore = parseUnits(poolRows[0].drn_reserve, 8);
+    const walletBefore = parseUnits(walletRows[0].balance, 2);
+    const inventoryBefore = parseUnits(inventory.drn_balance, 8);
+    const costBasisBefore = parseUnits(inventory.cost_basis_remaining, 2);
+
+    if ([kesBefore, drnBefore, walletBefore, inventoryBefore, costBasisBefore]
+        .some(value => value === null)) {
+      throw new Error('Invalid pool, wallet, or inventory precision');
+    }
+
+    if (kesBefore <= 0n || drnBefore <= 0n) {
+      fail(409, 'The selected DRN/KES pool has no usable liquidity');
+    }
+
+    if (drnInput > inventoryBefore) {
+      fail(400, 'Insufficient backed DRN inventory');
+    }
+
+    const feeBps = 30n;
+    const feeDenominator = 10000n;
+    const netDrn = drnInput * (feeDenominator - feeBps) / feeDenominator;
+    const feeDrn = drnInput - netDrn;
+    const kesOutput = kesBefore * netDrn / (drnBefore + netDrn);
+
+    if (netDrn <= 0n || kesOutput <= 0n || kesOutput >= kesBefore) {
+      fail(400, 'Sale amount is too small or exceeds available KES liquidity');
+    }
+
+    const kesAfter = kesBefore - kesOutput;
+    const drnAfter = drnBefore + drnInput;
+    const walletAfter = walletBefore + kesOutput;
+    const inventoryAfter = inventoryBefore - drnInput;
+
+    // Release cost basis proportionally, rounded down to the nearest cent.
+    const costBasisSold = inventoryBefore > 0n
+      ? costBasisBefore * drnInput / inventoryBefore
+      : 0n;
+    const costBasisAfter = costBasisBefore - costBasisSold;
+
+    const kesText = formatUnits(kesOutput, 2);
+    const drnText = formatUnits(drnInput, 8);
+    const feeText = formatUnits(feeDrn, 8);
+
+    await connection.execute(
+      `UPDATE network_liquidity_pools
+       SET kes_reserve = ?, drn_reserve = ?
+       WHERE wallet_type = ? AND quote_currency = 'KES'`,
+      [
+        formatUnits(kesAfter, 2),
+        formatUnits(drnAfter, 8),
+        walletType
+      ]
+    );
+
+    await recordNativeTokenMarketPrice(connection, walletType, 'pool_sell');
+
+    await connection.execute(
+      `UPDATE player_wallets
+       SET balance = ?
+       WHERE id = ? AND player_id = ?`,
+      [formatUnits(walletAfter, 2), walletId, req.playerId]
+    );
+
+    await connection.execute(
+      `UPDATE player_drn_inventory
+       SET drn_balance = ?, cost_basis_remaining = ?
+       WHERE id = ? AND player_id = ? AND wallet_type = ?`,
+      [
+        formatUnits(inventoryAfter, 8),
+        formatUnits(costBasisAfter, 2),
+        inventory.id,
+        req.playerId,
+        walletType
+      ]
+    );
+
+    await connection.execute(
+      `INSERT INTO wallet_transactions
+        (id, wallet_id, transaction_type, amount,
+         balance_before, balance_after, reference_id,
+         description, status)
+       VALUES (?, ?, 'pool_sell', ?, ?, ?, ?, ?, 'completed')`,
+      [
+        uuidv4(),
+        walletId,
+        kesText,
+        formatUnits(walletBefore, 2),
+        formatUnits(walletAfter, 2),
+        referenceId,
+        `Backed DRN sale; 0.30% fee deducted in DRN`
+      ]
+    );
+
+    await connection.execute(
+      `INSERT INTO player_drn_inventory_transactions
+        (player_id, wallet_type, currency, entry_type, amount,
+         balance_before, balance_after, cost_basis_before,
+         cost_basis_after, cost_basis_change, reference_id, description)
+       VALUES (?, ?, 'KES', 'sale', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        req.playerId,
+        walletType,
+        drnText,
+        formatUnits(inventoryBefore, 8),
+        formatUnits(inventoryAfter, 8),
+        formatUnits(costBasisBefore, 2),
+        formatUnits(costBasisAfter, 2),
+        `-${formatUnits(costBasisSold, 2)}`,
+        referenceId,
+        `Sold backed DRN to KES pool; fee ${feeText} DRN`
+      ]
+    );
+
+    await connection.execute(
+      `INSERT INTO network_liquidity_transactions
+        (id, wallet_type, quote_currency, entry_type,
+         kes_amount, drn_amount, kes_before, kes_after,
+         drn_before, drn_after, reference_id, description)
+       VALUES (?, ?, 'KES', 'pool_sell', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        uuidv4(),
+        walletType,
+        kesText,
+        drnText,
+        formatUnits(kesBefore, 2),
+        formatUnits(kesAfter, 2),
+        formatUnits(drnBefore, 8),
+        formatUnits(drnAfter, 8),
+        referenceId,
+        `Backed DRN inventory sale; 0.30% fee deducted in DRN`
+      ]
+    );
+
+    await connection.commit();
+    transactionStarted = false;
+
+    return res.json({
+      success: true,
+      message: 'Backed DRN sale completed',
+      trade: {
+        reference_id: referenceId,
+        wallet_type: walletType,
+        drn_sold: drnText,
+        fee_drn: feeText,
+        fee_percent: '0.30',
+        kes_received: kesText,
+        kes_wallet_balance: formatUnits(walletAfter, 2),
+        inventory_balance: formatUnits(inventoryAfter, 8),
+        cost_basis_remaining: formatUnits(costBasisAfter, 2),
+        pool_kes_reserve: formatUnits(kesAfter, 2),
+        pool_drn_reserve: formatUnits(drnAfter, 8)
+      }
+    });
+  } catch (err) {
+    if (transactionStarted) await connection.rollback();
+
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({
+        success: false,
+        message: 'This backed DRN sale has already been processed'
+      });
+    }
+
+    if (err.status) {
+      return res.status(err.status).json({
+        success: false, message: err.message
+      });
+    }
+
+    console.error('Backed DRN sale error:', err);
+    return res.status(500).json({
+      success: false, message: 'Could not complete backed DRN sale'
+    });
+  } finally {
+    connection.release();
+  }
+});
+
 router.get('/native/transactions', async (req, res) => {
   const walletType = String(req.query.wallet_type || 'demo').toLowerCase();
 

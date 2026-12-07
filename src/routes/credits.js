@@ -9,7 +9,8 @@ const { processCollatzPeriods } = require('../services/collatz-engine');
 const { lockDrnCollateralForGame } = require('../services/drn-house-reserve');
 const {
   releaseDrnCollateralForGame,
-  payDrnCollateralForGame
+  payDrnCollateralForGame,
+  applyDrnGamePricePressure
 } = require('../services/drn-house-reserve');
 
 const router = express.Router();
@@ -1463,7 +1464,9 @@ router.post('/game/start', async (req, res) => {
       throw new Error('Game payout cap exceeds treasury capacity.');
     }
 
-    // Secure the entire permitted payout before allowing the game to start.
+    // KES covers the original stake for loss/break-even settlement.
+    // The full payout cap is separately secured in backed DRN.
+    const kesReservedAmount = treasuryDecimal(treasuryCents(baseBalance));
     const initialReservedAmount = treasuryDecimal(payoutCapCents);
     const payoutCap = initialReservedAmount;
 
@@ -1471,7 +1474,7 @@ router.post('/game/start', async (req, res) => {
       treasuryCents(houseAfterRows[0].balance) -
       treasuryCents(houseAfterRows[0].reserved_balance);
 
-    if (availableAfterStake < treasuryCents(initialReservedAmount)) {
+    if (availableAfterStake < treasuryCents(kesReservedAmount)) {
       throw new Error('Insufficient unreserved treasury liquidity for this game.');
     }
 
@@ -1524,10 +1527,10 @@ router.post('/game/start', async (req, res) => {
          AND wallet_type = ?
          AND balance - reserved_balance >= CAST(? AS DECIMAL(18,2))`,
       [
-        initialReservedAmount,
+        kesReservedAmount,
         wallet.currency,
         wallet.wallet_type,
-        initialReservedAmount
+        kesReservedAmount
       ]
     );
 
@@ -1545,7 +1548,7 @@ router.post('/game/start', async (req, res) => {
         gameSessionId,
         wallet.currency,
         wallet.wallet_type,
-        initialReservedAmount,
+        kesReservedAmount,
         payoutCap
       ]
     );
@@ -1956,10 +1959,13 @@ router.post('/game/score-gas', async (req, res) => {
     const payoutCapCents = treasuryCents(reservationRows[0].payout_cap);
     const reservedCents = treasuryCents(reservationRows[0].reserved_amount);
 
-    // The full payout cap must remain reserved for the entire game.
-    if (reservedCents !== payoutCapCents) {
+    // KES reserves the original stake; the full cap is secured separately
+    // by the DRN collateral reservation.
+    const originalStakeCents = treasuryCents(economy.base_balance);
+    if (reservedCents !== originalStakeCents ||
+        reservedCents > payoutCapCents) {
       throw new Error(
-        'Game payout reservation does not match its fixed payout cap; reconciliation required.'
+        'Game KES stake reservation is inconsistent; reconciliation required.'
       );
     }
 
@@ -2341,6 +2347,57 @@ router.post('/score-bonus', async (req, res) => {
       throw new Error('Economy session has no linked wallet.');
     }
 
+    // Lock order: DRN reservation -> backing config -> AMM pool
+    // -> player wallet -> house KES wallet.
+    const [walletTypeRows] = await conn.execute(
+      `SELECT wallet_type
+         FROM player_wallets
+        WHERE id = ? AND player_id = ? AND status = 'active'`,
+      [economy.wallet_id, playerId]
+    );
+
+    if (!walletTypeRows.length) {
+      throw new Error('Linked economy wallet not found or inactive.');
+    }
+
+    const settlementWalletType = walletTypeRows[0].wallet_type;
+
+    await conn.execute(
+      `SELECT id
+         FROM house_drn_treasury_reservations
+        WHERE game_session_id = ?
+          AND wallet_type = ?
+          AND status = 'reserved'
+        FOR UPDATE`,
+      [sessionId, settlementWalletType]
+    );
+
+    const [backingConfigRows] = await conn.execute(
+      `SELECT enabled
+         FROM drn_house_backing_config
+        WHERE wallet_type = ?
+        FOR UPDATE`,
+      [settlementWalletType]
+    );
+
+    if (!backingConfigRows.length) {
+      throw new Error('DRN backing configuration is missing for settlement.');
+    }
+
+    if (Number(backingConfigRows[0].enabled) === 1) {
+      const [settlementPoolRows] = await conn.execute(
+        `SELECT kes_reserve, drn_reserve
+           FROM network_liquidity_pools
+          WHERE wallet_type = ? AND quote_currency = 'KES'
+          FOR UPDATE`,
+        [settlementWalletType]
+      );
+
+      if (!settlementPoolRows.length) {
+        throw new Error('Enabled DRN backing has no KES market pool.');
+      }
+    }
+
     const [walletRows] = await conn.execute(
       `SELECT id, balance, currency, wallet_type
        FROM player_wallets
@@ -2405,16 +2462,22 @@ router.post('/score-bonus', async (req, res) => {
     const treasuryBalanceCents = treasuryCents(treasuryRows[0].balance);
     const treasuryReservedCents = treasuryCents(treasuryRows[0].reserved_balance);
 
-    if (payoutCents > reservedCents) {
-      throw new Error('Final payout exceeds this game maximum reservation.');
-    }
-
     if (reservedCents > treasuryReservedCents) {
       throw new Error('House treasury reservation accounting is inconsistent.');
     }
 
+    if (payoutCents > payoutCapCents) {
+      throw new Error('Final payout exceeds this game payout cap.');
+    }
+
     const isProfitable =
       finalBalanceCents > treasuryCents(String(economy.base_balance));
+
+    // Losses and break-even games pay KES, limited to the original stake.
+    // Profitable games pay backed DRN and can exceed the KES stake reserve.
+    if (!isProfitable && payoutCents > reservedCents) {
+      throw new Error('KES payout exceeds the original stake reservation.');
+    }
 
     let drnReward = null;
     let payoutCurrency = 'KES';
@@ -2613,12 +2676,31 @@ router.post('/score-bonus', async (req, res) => {
         walletType: wallet.wallet_type,
         kesValue: economyReturn
       });
+
+      await applyDrnGamePricePressure(conn, {
+        gameSessionId: sessionId,
+        walletType: wallet.wallet_type,
+        outcome: 'win',
+        rewardDrn: drnReward.drnAmount
+      });
     } else {
       await releaseDrnCollateralForGame(conn, {
         gameSessionId: sessionId,
         actualKesPayout: economyReturn,
         finalStatus: 'settled'
       });
+
+      const realizedLossCents =
+        treasuryCents(String(economy.base_balance)) - payoutCents;
+
+      if (realizedLossCents > 0n) {
+        await applyDrnGamePricePressure(conn, {
+          gameSessionId: sessionId,
+          walletType: wallet.wallet_type,
+          outcome: 'loss',
+          realizedLossKes: treasuryDecimal(realizedLossCents)
+        });
+      }
     }
 
     let walletBalance = Number(wallet.balance);
@@ -3026,6 +3108,12 @@ router.post('/game/move-events', async (req, res) => {
     }
 
     conn = await pool.getConnection();
+
+    // Avoid stale REPEATABLE READ snapshots when the Collatz worker
+    // concurrently updates this economy session.
+    await conn.query(
+      'SET TRANSACTION ISOLATION LEVEL READ COMMITTED'
+    );
     await conn.beginTransaction();
     transactionStarted = true;
 
@@ -3072,6 +3160,8 @@ router.post('/game/move-events', async (req, res) => {
       });
     }
 
+    // Lock the active Collatz session directly. READ COMMITTED ensures
+    // this locking read sees the latest committed worker update.
     const [economies] = await conn.execute(
       `SELECT id, gas_balance, gas_consumed, started_at,
               last_gas_update, expires_at, current_balance, base_balance

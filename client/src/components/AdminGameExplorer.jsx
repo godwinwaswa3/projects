@@ -1,4 +1,16 @@
 import { useCallback, useEffect, useState } from 'react'
+import {
+  Chart as ChartJS,
+  CategoryScale,
+  LinearScale,
+  BarElement,
+  ArcElement,
+  PointElement,
+  LineElement,
+  Tooltip,
+  Legend
+} from 'chart.js'
+import { Bar, Doughnut, Line } from 'react-chartjs-2'
 import DrnReserveAdmin from './DrnReserveAdmin'
 import {
   getAdminGameExplorerOverview,
@@ -9,6 +21,82 @@ import {
   createAdminTreasuryAdjustment
 } from '../api/api'
 import './AdminGameExplorer.css'
+
+ChartJS.register(
+  CategoryScale,
+  LinearScale,
+  BarElement,
+  ArcElement,
+  PointElement,
+  LineElement,
+  Tooltip,
+  Legend
+)
+
+const chartText = '#c8c5bc'
+const chartGrid = 'rgba(255,255,255,0.08)'
+
+const chartOptions = {
+  responsive: true,
+  maintainAspectRatio: false,
+  interaction: { intersect: false, mode: 'index' },
+  plugins: {
+    legend: {
+      labels: { color: chartText, usePointStyle: true, padding: 18 }
+    },
+    tooltip: {
+      backgroundColor: '#111318',
+      borderColor: 'rgba(224,180,93,.35)',
+      borderWidth: 1,
+      titleColor: '#f3f0e9',
+      bodyColor: '#e8c77f',
+      padding: 12
+    }
+  },
+  scales: {
+    x: {
+      ticks: { color: chartText },
+      grid: { color: chartGrid }
+    },
+    y: {
+      beginAtZero: true,
+      ticks: { color: chartText },
+      grid: { color: chartGrid }
+    }
+  }
+}
+
+const doughnutOptions = {
+  responsive: true,
+  maintainAspectRatio: false,
+  plugins: {
+    legend: {
+      position: 'bottom',
+      labels: { color: chartText, usePointStyle: true, padding: 18 }
+    },
+    tooltip: {
+      backgroundColor: '#111318',
+      titleColor: '#f3f0e9',
+      bodyColor: '#e8c77f',
+      padding: 12
+    }
+  },
+  cutout: '68%'
+}
+
+function ChartPanel({ title, subtitle, children, className = '' }) {
+  return (
+    <article className={`agx-chart-panel ${className}`}>
+      <div className="agx-chart-heading">
+        <h3>{title}</h3>
+        {subtitle && <span>{subtitle}</span>}
+      </div>
+      <div className="agx-chart-canvas">{children}</div>
+    </article>
+  )
+}
+
+
 
 const number = value => Number(value || 0)
 const format = value => number(value).toLocaleString(undefined, { maximumFractionDigits: 2 })
@@ -324,6 +412,7 @@ export default function AdminGameExplorer() {
   const [detailLoading, setDetailLoading] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [activeSection, setActiveSection] = useState('overview')
 
   const loadAdminData = useCallback(async (requestedPage = 1, search = '') => {
     setLoading(true)
@@ -400,8 +489,6 @@ export default function AdminGameExplorer() {
 
   return (
     <section className="admin-game-explorer">
-      <DrnReserveAdmin />
-
       <div className="agx-header">
         <div>
           <span className="agx-eyebrow">ADMINISTRATION</span>
@@ -418,6 +505,29 @@ export default function AdminGameExplorer() {
         </button>
       </div>
 
+      <nav className="agx-workspace-nav" aria-label="Admin workspaces">
+        {[
+          { id: 'overview', icon: '▦', label: 'Overview', hint: 'Platform metrics' },
+          { id: 'reserve', icon: '◈', label: 'DRN Reserve', hint: 'Collateral controls' },
+          { id: 'treasury', icon: '▤', label: 'Treasury', hint: 'House finances' },
+          { id: 'history', icon: '◷', label: 'Game History', hint: 'Player sessions' }
+        ].map(item => (
+          <button
+            type="button"
+            key={item.id}
+            className={`agx-workspace-tab ${activeSection === item.id ? 'active' : ''}`}
+            onClick={() => setActiveSection(item.id)}
+            aria-current={activeSection === item.id ? 'page' : undefined}
+          >
+            <span className="agx-tab-icon">{item.icon}</span>
+            <span className="agx-tab-copy">
+              <strong>{item.label}</strong>
+              <small>{item.hint}</small>
+            </span>
+          </button>
+        ))}
+      </nav>
+
       {error && (
         <div className="agx-error">
           {error}
@@ -429,6 +539,8 @@ export default function AdminGameExplorer() {
         <div className="agx-empty">Checking administrator access and loading analytics...</div>
       ) : overview ? (
         <>
+          {activeSection === 'overview' && (
+            <>
           <div className="agx-heading">
             <h3>Platform overview</h3>
             <span>Platform-wide records</span>
@@ -460,10 +572,184 @@ export default function AdminGameExplorer() {
             <Metric label="Score bonus credits" value={format(rewards.scoreBonusCredits)} />
           </div>
 
+
+          <div className="agx-heading">
+            <h3>Visual analytics</h3>
+            <span>Live database aggregates · last 14 days where applicable</span>
+          </div>
+
+          <div className="agx-metrics agx-metrics-highlights">
+            <Metric label="Total merges" value={format(overview.merges?.total_merges)} />
+            <Metric label="Merged tile value" value={format(overview.merges?.merged_tile_value)} />
+            <Metric label="Collatz steps" value={format(overview.merges?.collatz_steps)} />
+            <Metric label="KES returned" value={`KES ${format(overview.payouts?.kes_returns)}`} />
+            <Metric label="DRN game rewards" value={`${format(overview.payouts?.drn_paid)} DRN`} />
+            <Metric label="DRN KES equivalent" value={`KES ${format(overview.payouts?.drn_value_kes)}`} />
+          </div>
+
+          <div className="agx-chart-grid">
+            <ChartPanel
+              title="Game outcomes"
+              subtitle="Completed, unfinished and won sessions"
+            >
+              <Doughnut
+                data={{
+                  labels: ['Completed', 'Unfinished', 'Won'],
+                  datasets: [{
+                    data: [
+                      number(games.completed_games),
+                      number(games.unfinished_games),
+                      number(games.games_won)
+                    ],
+                    backgroundColor: ['#56b88a', '#e0b45d', '#6e9ee8'],
+                    borderColor: '#191a1e',
+                    borderWidth: 3
+                  }]
+                }}
+                options={doughnutOptions}
+              />
+            </ChartPanel>
+
+            <ChartPanel
+              title="Completed game score distribution"
+              subtitle="Actual final scores grouped into ranges"
+            >
+              <Bar
+                data={{
+                  labels: (overview.scoreDistribution || []).map(item => item.range),
+                  datasets: [{
+                    label: 'Games',
+                    data: (overview.scoreDistribution || []).map(item => item.count),
+                    backgroundColor: 'rgba(224,180,93,.78)',
+                    borderRadius: 7
+                  }]
+                }}
+                options={chartOptions}
+              />
+            </ChartPanel>
+
+            <ChartPanel
+              title="Daily gameplay activity"
+              subtitle="Game sessions started over the last 14 days"
+            >
+              <Line
+                data={{
+                  labels: (overview.dailyTrend || []).map(item =>
+                    String(item.day).slice(0, 10)
+                  ),
+                  datasets: [{
+                    label: 'Games started',
+                    data: (overview.dailyTrend || []).map(item => item.games),
+                    borderColor: '#e0b45d',
+                    backgroundColor: 'rgba(224,180,93,.13)',
+                    fill: true,
+                    tension: .35,
+                    pointRadius: 3
+                  }]
+                }}
+                options={chartOptions}
+              />
+            </ChartPanel>
+
+            <ChartPanel
+              title="Merge and Collatz activity"
+              subtitle="Merge events and transition totals"
+            >
+              <Bar
+                data={{
+                  labels: ['Merges', 'Odd transitions', 'Even transitions'],
+                  datasets: [{
+                    label: 'Recorded events',
+                    data: [
+                      number(overview.merges?.total_merges),
+                      number(overview.merges?.odd_transitions),
+                      number(overview.merges?.even_transitions)
+                    ],
+                    backgroundColor: ['#e0b45d', '#6e9ee8', '#56b88a'],
+                    borderRadius: 7
+                  }]
+                }}
+                options={chartOptions}
+              />
+            </ChartPanel>
+
+            <ChartPanel
+              title="Gas economy"
+              subtitle="Issued, consumed and currently stored"
+            >
+              <Bar
+                data={{
+                  labels: ['Gas units'],
+                  datasets: [
+                    {
+                      label: 'Issued',
+                      data: [number(economy.gas_issued)],
+                      backgroundColor: '#e0b45d',
+                      borderRadius: 6
+                    },
+                    {
+                      label: 'Consumed',
+                      data: [number(economy.gas_consumed)],
+                      backgroundColor: '#6e9ee8',
+                      borderRadius: 6
+                    },
+                    {
+                      label: 'Stored',
+                      data: [number(economy.stored_gas_balance)],
+                      backgroundColor: '#56b88a',
+                      borderRadius: 6
+                    }
+                  ]
+                }}
+                options={chartOptions}
+              />
+            </ChartPanel>
+
+            <ChartPanel
+              title="Player payouts"
+              subtitle="KES returns and DRN rewards valued in KES"
+            >
+              <Line
+                data={{
+                  labels: (overview.dailyTrend || []).map(item =>
+                    String(item.day).slice(0, 10)
+                  ),
+                  datasets: [
+                    {
+                      label: 'KES wallet returns',
+                      data: (overview.dailyTrend || []).map(item => item.kesReturns),
+                      borderColor: '#56b88a',
+                      backgroundColor: 'rgba(86,184,138,.12)',
+                      tension: .35,
+                      pointRadius: 3
+                    },
+                    {
+                      label: 'DRN reward KES value',
+                      data: (overview.dailyTrend || []).map(item => item.drnValueKes),
+                      borderColor: '#6e9ee8',
+                      backgroundColor: 'rgba(110,158,232,.12)',
+                      tension: .35,
+                      pointRadius: 3
+                    }
+                  ]
+                }}
+                options={chartOptions}
+              />
+            </ChartPanel>
+          </div>
+
+
           <p className="agx-note">{overview.accountingNote}</p>
+            </>
+          )}
 
-          <TreasuryPanel />
 
+          {activeSection === 'reserve' && <DrnReserveAdmin />}
+
+          {activeSection === 'treasury' && <TreasuryPanel />}
+
+          {activeSection === 'history' && (
+            <>
           <div className="agx-heading">
             <h3>Platform game history</h3>
             <span>{format(pagination.total)} matching sessions</span>
@@ -556,6 +842,8 @@ export default function AdminGameExplorer() {
               Next →
             </button>
           </div>
+            </>
+          )}
         </>
       ) : null}
     </section>

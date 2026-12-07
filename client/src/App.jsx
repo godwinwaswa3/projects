@@ -8,6 +8,7 @@ import FinancialWallet from './components/FinancialWallet'
 import EconomyPanel from './components/EconomyPanel'
 import GameExplorer from './components/GameExplorer'
 import AdminGameExplorer from './components/AdminGameExplorer'
+import DrnMarketAdmin from './pages/DrnMarketAdmin'
 import {
   getAuthToken,
   getCurrentAccount,
@@ -38,9 +39,15 @@ function normalizeRoute(path) {
     '/',
     '/play',
     '/wallet',
+    '/wallet/manage',
+    '/wallet/transfer',
+    '/wallet/exchange',
+    '/wallet/market',
+    '/wallet/transactions',
     '/economy',
     '/game-explorer',
     '/admin/game-explorer',
+    '/admin/drn-market',
     '/account'
   ]
 
@@ -210,6 +217,7 @@ const [authReady, setAuthReady] = useState(false)
     }
   })
   const [gameOver, setGameOver] = useState(false)
+  const [gameSettlement, setGameSettlement] = useState(null)
   const [won, setWon] = useState(false)
   const [gameSessionReady, setGameSessionReady] = useState(false)
   const [needsInvestment, setNeedsInvestment] = useState(false)
@@ -402,10 +410,20 @@ const startNewGame = useCallback(async () => {
       await Promise.all([gasQueueRef.current, stateQueueRef.current])
     }
 
+    // Fully clear the previous game's transient UI before preparing
+    // another investment. Historical server records remain untouched.
     setGameSessionReady(false)
+    setGameSettlement(null)
     setInvestmentEconomySessionId(null)
+    setLiveEconomyState(null)
+    setLiveTradeOutcomes([])
+    setOutcomeTrackerError('')
+    setOutcomeDashboardOpen(false)
+    setRewardMessage('')
+    setMilestoneQueue([])
     setInvestmentError('')
     setInvestmentAmount('')
+
     await refreshInvestmentWallet()
     await prepareFairness()
     setInvestmentModalOpen(true)
@@ -476,6 +494,16 @@ const startNewGame = useCallback(async () => {
       if (!Number.isInteger(economySessionId) || economySessionId <= 0) {
         throw new Error('The server did not return a valid economy session ID.')
       }
+      // Ensure no previous settlement survives into the new game.
+      setGameSettlement(null)
+      setLiveEconomyState(null)
+      setLiveTradeOutcomes([])
+      setOutcomeTrackerError('')
+      setOutcomeDashboardOpen(false)
+      setRewardMessage('')
+      setMilestoneQueue([])
+      finalizationPromiseRef.current = Promise.resolve(null)
+
       setInvestmentEconomySessionId(economySessionId)
       const nextBoard = newGameBoard()
 
@@ -740,6 +768,15 @@ useEffect(() => {
       if (!response || !response.success) {
         throw new Error('Score reward submission was unsuccessful.')
       }
+
+      setGameSettlement({
+        payoutCurrency: response.payoutCurrency || 'KES',
+        kesPayout: Number(response.kesPayout ?? response.economyReturn ?? 0),
+        drnPayout: Number(response.drnPayout ?? 0),
+        exchangeRate: response.exchangeRate == null
+          ? null
+          : Number(response.exchangeRate)
+      })
 
       setCredits(Number(response.credits))
 
@@ -1172,7 +1209,7 @@ function handleSignedOut() {
         ].map(([path, label]) => (
           <button
             key={path}
-            className={route === path ? 'route-nav-active' : ''}
+            className={(path === '/wallet' ? route.startsWith('/wallet') : route === path) ? 'route-nav-active' : ''}
             onClick={() => navigate(path)}
           >
             {label}
@@ -1180,12 +1217,38 @@ function handleSignedOut() {
         ))}
       </nav>
 
+      {route.startsWith('/wallet') && (
+        <nav className="wallet-subnav" aria-label="Wallet navigation">
+          {[
+            ['/wallet', 'Overview'],
+            ['/wallet/manage', 'Manage'],
+            ['/wallet/transfer', 'Transfer'],
+            ['/wallet/exchange', 'Exchange'],
+            ['/wallet/market', 'Market'],
+            ['/wallet/transactions', 'Activity']
+          ].map(([path, label]) => (
+            <button
+              key={path}
+              className={route === path ? 'wallet-subnav-active' : ''}
+              onClick={() => navigate(path)}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
+      )}
+
       {route !== '/' && route !== '/play' && (
         <section className="route-heading">
           <span className="eyebrow">DRISSNOW</span>
           <h2>
             {{
-              '/wallet': 'Peanut Credits Wallet',
+              '/wallet': 'Wallet Overview',
+              '/wallet/manage': 'Manage Wallets',
+              '/wallet/transfer': 'Wallet Transfers',
+              '/wallet/exchange': 'DRN Exchange',
+              '/wallet/market': 'DRN/KES Live Market',
+              '/wallet/transactions': 'Wallet Activity',
               '/economy': 'Your Economy',
               '/game-explorer': 'Game Explorer',
               '/admin/game-explorer': 'Platform Explorer',
@@ -1491,6 +1554,49 @@ function handleSignedOut() {
                     ? 'Excellent work. You can keep playing or start again.'
                     : 'Your final score is ' + score.toLocaleString() + '.'}
                 </p>
+
+                {gameSettlement && (
+                  <div className="game-settlement-result">
+                    {gameSettlement.payoutCurrency === 'DRN' ? (
+                      <>
+                        <strong>DRN REWARD RECEIVED</strong>
+                        <div>
+                          {gameSettlement.drnPayout.toLocaleString('en-KE', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 8
+                          })} DRN
+                        </div>
+                        <small>
+                          KES equivalent: KSh {gameSettlement.kesPayout.toLocaleString('en-KE', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2
+                          })}
+                        </small>
+                        {gameSettlement.exchangeRate > 0 && (
+                          <small>
+                            Rate: 1 DRN = KSh {gameSettlement.exchangeRate.toLocaleString('en-KE', {
+                              minimumFractionDigits: 4,
+                              maximumFractionDigits: 8
+                            })}
+                          </small>
+                        )}
+                        <small>Credited to your DRN inventory. Your KES wallet was not credited.</small>
+                      </>
+                    ) : (
+                      <>
+                        <strong>KES PAYOUT</strong>
+                        <div>
+                          KSh {gameSettlement.kesPayout.toLocaleString('en-KE', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2
+                          })}
+                        </div>
+                        <small>Credited to your KES wallet.</small>
+                      </>
+                    )}
+                  </div>
+                )}
+
                 <button className="new-game-button" onClick={startNewGame}>
                   Play again
                 </button>
@@ -1518,9 +1624,21 @@ function handleSignedOut() {
       </section>
       )}
 
-      {route === '/wallet' && (
+      {route.startsWith('/wallet') && (
         account?.playerId
-          ? <FinancialWallet key={account.playerId} />
+          ? (
+            <FinancialWallet
+              key={account.playerId}
+              view={{
+                '/wallet': 'overview',
+                '/wallet/manage': 'manage',
+                '/wallet/transfer': 'transfer',
+                '/wallet/exchange': 'exchange',
+                '/wallet/market': 'market',
+                '/wallet/transactions': 'transactions'
+              }[route]}
+            />
+          )
           : <p className="route-message">Sign in to view your financial wallet.</p>
       )}
 
@@ -1536,6 +1654,12 @@ function handleSignedOut() {
 
       {route === '/admin/game-explorer' && account?.playerId && (
         <AdminGameExplorer />
+      )}
+
+      {route === '/admin/drn-market' && (
+        account?.playerId
+          ? <DrnMarketAdmin />
+          : <p className="route-message">Sign in with an administrator account to manage the DRN market.</p>
       )}
 
       {route === '/account' && (

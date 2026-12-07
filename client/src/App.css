@@ -2409,3 +2409,232 @@ button.new-game-button,
 @media (max-width: 360px) {
   .outcome-pnl-grid { grid-template-columns: 1fr; }
 }
+
+.wallet-subnav {
+  display: flex;
+  gap: 7px;
+  padding: 9px 12px;
+  margin: 0 0 14px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  border-bottom: 1px solid rgba(128,128,128,.2);
+}
+
+.wallet-subnav button {
+  flex: 0 0 auto;
+  padding: 8px 13px;
+  border: 1px solid rgba(128,128,128,.25);
+  border-radius: 9px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.wallet-subnav button.wallet-subnav-active {
+  background: rgba(45,145,125,.18);
+  border-color: #218b79;
+  color: #35b99d;
+}
+
+
+
+/* ============================================================
+   COMPACT FINANCIAL WALLET — unified wallet route styling
+============================================================ */
+
+.financial-wallet {
+  width: 100%;
+  max-width: 950px !important;
+  padding: 10px !important;
+  margin: 0 auto !important;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.financial-wallet *,
+.financial-wallet *::before,
+.financial-wallet *::after {
+  box-sizing: border-box;
+}
+
+.financial-wallet h2 {
+  margin: 5px 0 7px !important;
+  font-size: 18px !important;
+  line-height: 1.25;
+  letter-spacing: -.35px;
+}
+
+.financial-wallet h3 {
+  margin-top: 0 !important;
+  margin-bottom: 7px !important;
+  font-size: 14px !important;
+  line-height: 1.3;
+}
+
+.financial-wallet h4 {
+  margin: 5px 0 8px !important;
+  font-size: 12px !important;
+}
+
+.financial-wallet p {
+  margin-top: 5px;
+  margin-bottom: 8px;
+  font-size: 11px !important;
+  line-height: 1.45;
+}
+
+.financial-wallet small {
+  font-size: 10px !important;
+}
+
+.financial-wallet strong {
+  line-height: 1.35;
+}
+
+.financial-wallet section {
+  margin-top: 10px !important;
+  margin-bottom: 10px !important;
+  padding: 11px !important;
+  border-radius: 10px !important;
+}
+
+.financial-wallet form {
+  margin: 10px 0 !important;
+  padding: 12px !important;
+  border-radius: 10px !important;
+}
+
+.financial-wallet label {
+  display: block;
+  margin: 6px 0 4px !important;
+  font-size: 10px !important;
+  font-weight: 700;
+  letter-spacing: .25px;
+  opacity: .85;
+}
+
+.financial-wallet input,
+.financial-wallet select,
+.financial-wallet textarea {
+  min-height: 34px;
+  width: 100%;
+  padding: 7px 9px !important;
+  margin-bottom: 8px !important;
+  border-radius: 7px !important;
+  font-size: 11px !important;
+}
+
+.financial-wallet button {
+  min-height: 32px;
+  padding: 7px 11px !important;
+  border-radius: 7px !important;
+  font-size: 11px !important;
+  line-height: 1.3;
+}
+
+.financial-wallet table {
+  width: 100%;
+  font-size: 10px !important;
+  border-collapse: collapse;
+}
+
+.financial-wallet th,
+.financial-wallet td {
+  padding: 7px 6px !important;
+  font-size: 10px !important;
+  overflow-wrap: anywhere;
+}
+
+.financial-wallet hr {
+  margin: 10px 0 !important;
+  opacity: .2;
+}
+
+.financial-wallet .wallet-balance {
+  gap: 4px;
+  margin-top: 12px;
+}
+
+.financial-wallet .wallet-balance strong {
+  font-size: 25px !important;
+}
+
+.financial-wallet .wallet-symbol {
+  width: 34px;
+  height: 34px;
+  font-size: 18px;
+  border-radius: 9px;
+}
+
+.financial-wallet .wallet-divider {
+  margin: 12px 0;
+}
+
+.financial-wallet .wallet-message {
+  margin-top: 9px;
+  padding: 8px;
+  font-size: 10px;
+}
+
+.financial-wallet .wallet-redeem-form {
+  gap: 7px;
+}
+
+.financial-wallet .wallet-primary-button,
+.financial-wallet .wallet-use-button {
+  padding: 8px 12px !important;
+  font-size: 11px !important;
+}
+
+.financial-wallet .wallet-refresh {
+  margin-top: 8px;
+  padding: 6px 9px !important;
+}
+
+.wallet-subnav {
+  gap: 5px !important;
+  padding: 6px 8px !important;
+  margin-bottom: 8px !important;
+}
+
+.wallet-subnav button {
+  min-height: 29px;
+  padding: 6px 10px !important;
+  border-radius: 7px !important;
+  font-size: 10px !important;
+}
+
+@media (max-width: 600px) {
+  .financial-wallet {
+    padding: 6px !important;
+  }
+
+  .financial-wallet section,
+  .financial-wallet form {
+    padding: 9px !important;
+  }
+
+  .financial-wallet h2 {
+    font-size: 16px !important;
+  }
+
+  .financial-wallet h3 {
+    font-size: 13px !important;
+  }
+
+  .financial-wallet input,
+  .financial-wallet select,
+  .financial-wallet textarea {
+    min-height: 32px;
+  }
+
+  .financial-wallet table {
+    display: block;
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+}

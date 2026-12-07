@@ -521,75 +521,208 @@ router.get('/session/:id', async (req, res) => {
 
 router.get('/admin/overview', requireAdmin, async (req, res) => {
   try {
-    const [[players], [games], [economy], [ledger]] = await Promise.all([
-      pool.execute(
-        `SELECT COUNT(*) AS registered_players
-         FROM players`
-      ),
+    const [
+      [players],
+      [games],
+      [economy],
+      [ledger],
+      [merges],
+      [payouts],
+      [dailyTrend],
+      [scoreDistribution]
+    ] = await Promise.all([
+      pool.execute(`
+        SELECT COUNT(*) AS registered_players
+        FROM players
+      `),
 
-      pool.execute(
-        `SELECT
-           COUNT(*) AS total_games,
-           SUM(CASE WHEN completed_at IS NOT NULL THEN 1 ELSE 0 END)
-             AS completed_games,
-           SUM(CASE WHEN completed_at IS NULL THEN 1 ELSE 0 END)
-             AS unfinished_games,
-           SUM(CASE WHEN game_won = 1 THEN 1 ELSE 0 END)
-             AS games_won,
-           COALESCE(AVG(
-             CASE WHEN completed_at IS NOT NULL
-                  THEN final_score END
-           ), 0) AS average_completed_score
-         FROM game_sessions`
-      ),
+      pool.execute(`
+        SELECT
+          COUNT(*) AS total_games,
+          SUM(CASE WHEN completed_at IS NOT NULL THEN 1 ELSE 0 END) AS completed_games,
+          SUM(CASE WHEN completed_at IS NULL THEN 1 ELSE 0 END) AS unfinished_games,
+          SUM(CASE WHEN game_won = 1 THEN 1 ELSE 0 END) AS games_won,
+          COALESCE(AVG(
+            CASE WHEN completed_at IS NOT NULL THEN final_score END
+          ), 0) AS average_completed_score
+        FROM game_sessions
+      `),
 
-      pool.execute(
-        `SELECT
-           COUNT(*) AS economy_sessions,
-           COALESCE(SUM(gas_purchased), 0) AS gas_issued,
-           COALESCE(SUM(gas_consumed), 0) AS gas_consumed,
-           COALESCE(SUM(gas_balance), 0) AS stored_gas_balance,
-           SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END)
-             AS active_economy_sessions
-         FROM economy_sessions`
-      ),
+      pool.execute(`
+        SELECT
+          COUNT(*) AS economy_sessions,
+          COALESCE(SUM(gas_purchased), 0) AS gas_issued,
+          COALESCE(SUM(gas_consumed), 0) AS gas_consumed,
+          COALESCE(SUM(gas_balance), 0) AS stored_gas_balance,
+          SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_economy_sessions
+        FROM economy_sessions
+      `),
 
-      pool.execute(
-        `SELECT
-           COALESCE(SUM(
-             CASE
-               WHEN reason = 'gas_purchase'
-               THEN CAST(
-                 JSON_UNQUOTE(JSON_EXTRACT(meta, '$.gasAmount'))
-                 AS DECIMAL(20,6)
-               )
-               ELSE 0
-             END
-           ), 0) AS paid_gas,
-           SUM(CASE WHEN reason = 'gas_purchase' THEN 1 ELSE 0 END)
-             AS paid_gas_purchases,
-           COALESCE(SUM(
-             CASE WHEN reason = 'gas_purchase'
-                  THEN -change_amount ELSE 0 END
-           ), 0) AS credits_spent_on_gas,
-           COALESCE(SUM(
-             CASE WHEN reason = 'score-bonus'
-                  THEN change_amount ELSE 0 END
-           ), 0) AS score_bonus_credits
-         FROM credit_ledger`
-      )
+      pool.execute(`
+        SELECT
+          COALESCE(SUM(
+            CASE WHEN reason = 'gas_purchase'
+              THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(meta, '$.gasAmount')) AS DECIMAL(20,6))
+              ELSE 0 END
+          ), 0) AS paid_gas,
+          SUM(CASE WHEN reason = 'gas_purchase' THEN 1 ELSE 0 END) AS paid_gas_purchases,
+          COALESCE(SUM(
+            CASE WHEN reason = 'gas_purchase' THEN -change_amount ELSE 0 END
+          ), 0) AS credits_spent_on_gas,
+          COALESCE(SUM(
+            CASE WHEN reason = 'score-bonus' THEN change_amount ELSE 0 END
+          ), 0) AS score_bonus_credits
+        FROM credit_ledger
+      `),
+
+      pool.execute(`
+        SELECT
+          COUNT(*) AS total_merges,
+          COALESCE(SUM(merged_tile), 0) AS merged_tile_value,
+          COALESCE(SUM(odd_transitions), 0) AS odd_transitions,
+          COALESCE(SUM(even_transitions), 0) AS even_transitions,
+          COALESCE(SUM(collatz_steps), 0) AS collatz_steps,
+          COUNT(DISTINCT game_session_id) AS games_with_merges
+        FROM game_merge_events
+      `),
+
+      pool.execute(`
+        SELECT
+          COALESCE((
+            SELECT SUM(amount)
+            FROM wallet_transactions
+            WHERE transaction_type = 'economy_return'
+              AND status = 'completed'
+          ), 0) AS kes_returns,
+          COALESCE((
+            SELECT COUNT(*)
+            FROM wallet_transactions
+            WHERE transaction_type = 'economy_return'
+              AND status = 'completed'
+          ), 0) AS kes_return_count,
+          COALESCE((
+            SELECT SUM(amount)
+            FROM player_drn_inventory_transactions
+            WHERE entry_type = 'game_reward'
+          ), 0) AS drn_paid,
+          COALESCE((
+            SELECT COUNT(*)
+            FROM player_drn_inventory_transactions
+            WHERE entry_type = 'game_reward'
+          ), 0) AS drn_reward_count,
+          COALESCE((
+            SELECT SUM(kes_value)
+            FROM house_drn_treasury_transactions
+            WHERE entry_type = 'settlement_out'
+          ), 0) AS drn_value_kes,
+          COALESCE((
+            SELECT SUM(amount)
+            FROM house_drn_treasury_transactions
+            WHERE entry_type = 'settlement_out'
+          ), 0) AS house_drn_debit
+      `),
+
+      pool.execute(`
+        SELECT
+          activity.day,
+          SUM(activity.games) AS games,
+          SUM(activity.merges) AS merges,
+          SUM(activity.kes_returns) AS kes_returns,
+          SUM(activity.drn_value_kes) AS drn_value_kes
+        FROM (
+          SELECT
+            DATE(started_at) AS day,
+            COUNT(*) AS games,
+            0 AS merges,
+            0 AS kes_returns,
+            0 AS drn_value_kes
+          FROM game_sessions
+          WHERE started_at >= DATE_SUB(CURDATE(), INTERVAL 13 DAY)
+          GROUP BY DATE(started_at)
+
+          UNION ALL
+
+          SELECT
+            DATE(created_at) AS day,
+            0,
+            COUNT(*),
+            0,
+            0
+          FROM game_merge_events
+          WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 13 DAY)
+          GROUP BY DATE(created_at)
+
+          UNION ALL
+
+          SELECT
+            DATE(created_at) AS day,
+            0,
+            0,
+            SUM(amount),
+            0
+          FROM wallet_transactions
+          WHERE transaction_type = 'economy_return'
+            AND status = 'completed'
+            AND created_at >= DATE_SUB(CURDATE(), INTERVAL 13 DAY)
+          GROUP BY DATE(created_at)
+
+          UNION ALL
+
+          SELECT
+            DATE(created_at) AS day,
+            0,
+            0,
+            0,
+            SUM(cost_basis_change)
+          FROM player_drn_inventory_transactions
+          WHERE entry_type = 'game_reward'
+            AND created_at >= DATE_SUB(CURDATE(), INTERVAL 13 DAY)
+          GROUP BY DATE(created_at)
+        ) AS activity
+        GROUP BY activity.day
+        ORDER BY activity.day ASC
+      `),
+
+      pool.execute(`
+        SELECT
+          CASE
+            WHEN final_score < 100 THEN '0–99'
+            WHEN final_score < 500 THEN '100–499'
+            WHEN final_score < 1000 THEN '500–999'
+            WHEN final_score < 2000 THEN '1,000–1,999'
+            ELSE '2,000+'
+          END AS score_range,
+          COUNT(*) AS game_count
+        FROM game_sessions
+        WHERE completed_at IS NOT NULL
+        GROUP BY
+          CASE
+            WHEN final_score < 100 THEN '0–99'
+            WHEN final_score < 500 THEN '100–499'
+            WHEN final_score < 1000 THEN '500–999'
+            WHEN final_score < 2000 THEN '1,000–1,999'
+            ELSE '2,000+'
+          END
+        ORDER BY MIN(final_score)
+      `)
     ]);
+
+    const numeric = row => Object.fromEntries(
+      Object.entries(row || {}).map(([key, value]) => [
+        key,
+        value == null ? 0 : (
+          typeof value === 'string' && value.trim() !== '' && !Number.isNaN(Number(value))
+            ? Number(value)
+            : value
+        )
+      ])
+    );
 
     return res.json({
       success: true,
-      players: players[0],
-      games: games[0],
-      economy: {
-        ...economy[0],
-        gas_issued: Number(economy[0].gas_issued || 0),
-        gas_consumed: Number(economy[0].gas_consumed || 0),
-        stored_gas_balance: Number(economy[0].stored_gas_balance || 0)
-      },
+      players: numeric(players[0]),
+      games: numeric(games[0]),
+      economy: numeric(economy[0]),
       gasPurchases: {
         paidGas: Number(ledger[0].paid_gas || 0),
         purchaseCount: Number(ledger[0].paid_gas_purchases || 0),
@@ -598,8 +731,21 @@ router.get('/admin/overview', requireAdmin, async (req, res) => {
       rewards: {
         scoreBonusCredits: Number(ledger[0].score_bonus_credits || 0)
       },
+      merges: numeric(merges[0]),
+      payouts: numeric(payouts[0]),
+      dailyTrend: dailyTrend.map(row => ({
+        day: row.day,
+        games: Number(row.games || 0),
+        merges: Number(row.merges || 0),
+        kesReturns: Number(row.kes_returns || 0),
+        drnValueKes: Number(row.drn_value_kes || 0)
+      })),
+      scoreDistribution: scoreDistribution.map(row => ({
+        range: row.score_range,
+        count: Number(row.game_count || 0)
+      })),
       accountingNote:
-        'Gas issued is paid plus score-earned gas recorded in economy sessions. Paid gas is independently sourced from the ledger. Carry-forward is not new gas and is excluded from gas issued.'
+        'Gas issued and consumed come from economy sessions. KES returns count completed economy_return wallet transactions. DRN rewards count player inventory game_reward credits; their KES equivalent is sourced from house treasury settlement_out records. Reservations are not counted as payouts.'
     });
   } catch (err) {
     console.error('Game Explorer admin overview error:', err);
@@ -611,7 +757,6 @@ router.get('/admin/overview', requireAdmin, async (req, res) => {
   }
 });
 
-// =====================================================
 // ADMIN: SEARCHABLE PLATFORM GAME HISTORY
 // GET /api/game-explorer/admin/history
 // =====================================================
@@ -1763,5 +1908,221 @@ router.post('/admin/treasury/adjustment', requireAdmin, async (req, res) => {
   }
 });
 
+
+
+// Fresh demo DRN market initialization.
+// Transfers unreserved house KES into segregated market backing.
+router.post('/admin/network/market/initialize', requireAdmin, async (req, res) => {
+  try {
+    const { initializeMarket } = require('../services/drn-market-supply-engine');
+
+    const result = await initializeMarket({
+      walletType: req.body?.walletType || 'demo',
+      kesAmount: req.body?.kesAmount,
+      targetPrice: req.body?.targetPrice,
+      referenceId: req.body?.referenceId
+    });
+
+    return res.json(result);
+  } catch (err) {
+    console.error('DRN market initialization error:', err);
+
+    return res.status(409).json({
+      success: false,
+      message: err.message || 'Could not initialize the DRN demo market.'
+    });
+  }
+});
+
+
+// DRN demo market intervention funding.
+router.post('/admin/network/market/intervention/fund', requireAdmin, async (req, res) => {
+  try {
+    const { fundIntervention } = require('../services/drn-market-controller');
+    const result = await fundIntervention({
+      amount: req.body?.amount,
+      referenceId: req.body?.referenceId
+    });
+    return res.json(result);
+  } catch (err) {
+    console.error('DRN intervention funding:', err);
+    return res.status(409).json({ success: false, message: err.message });
+  }
+});
+
+// DRN market controller status.
+router.get('/admin/network/market/status', requireAdmin, async (req, res) => {
+  try {
+    const [config] = await pool.execute(
+      `SELECT * FROM drn_market_engine_config WHERE wallet_type='demo'`
+    );
+    const [backing] = await pool.execute(
+      `SELECT balance,reserved_balance,
+              balance-reserved_balance AS available
+         FROM drn_market_backing_wallets
+        WHERE wallet_type='demo' AND currency='KES'`
+    );
+    const [intervention] = await pool.execute(
+      `SELECT balance,reserved_balance,
+              balance-reserved_balance AS available
+         FROM drn_market_intervention_wallets
+        WHERE wallet_type='demo' AND currency='KES'`
+    );
+    const [inventory] = await pool.execute(
+      `SELECT balance,reserved_balance,
+              balance-reserved_balance AS available
+         FROM drn_market_inventory WHERE wallet_type='demo'`
+    );
+    const [recovered] = await pool.execute(
+      `SELECT balance,reserved_balance,
+              balance-reserved_balance AS available
+         FROM drn_market_recovered_inventory WHERE wallet_type='demo'`
+    );
+    const [tradeStats] = await pool.execute(
+      `SELECT event_type, status, COUNT(*) AS total,
+              MAX(created_at) AS latest
+         FROM drn_market_engine_events
+        WHERE wallet_type='demo'
+        GROUP BY event_type,status`
+    );
+    const [recentTrades] = await pool.execute(
+      `SELECT event_type,status,market_price,price_deviation_percent,
+              amount_kes,amount_drn,created_at
+         FROM drn_market_engine_events
+        WHERE wallet_type='demo'
+          AND status IN ('applied','blocked','failed')
+        ORDER BY id DESC
+        LIMIT 15`
+    );
+    const [market] = await pool.execute(
+      `SELECT kes_reserve,drn_reserve,
+              kes_reserve/NULLIF(drn_reserve,0) AS market_price
+         FROM network_liquidity_pools
+        WHERE wallet_type='demo' AND quote_currency='KES'`
+    );
+    return res.json({
+      success: true,
+      config: config[0] || null,
+      backing: backing[0] || null,
+      intervention: intervention[0] || null,
+      inventory: inventory[0] || null,
+      recovered: recovered[0] || null,
+      tradeStats,
+      recentTrades,
+      market: market[0] || null
+    });
+  } catch (err) {
+    console.error('DRN market status:', err);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// Explicit admin enable/pause. Never enables real market.
+router.post('/admin/network/market/enable', requireAdmin, async (req, res) => {
+  const enabled = req.body?.enabled === true;
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [rows] = await conn.execute(
+      `SELECT target_price_kes_per_drn
+         FROM drn_market_engine_config
+        WHERE wallet_type='demo' FOR UPDATE`
+    );
+    if (!rows.length) throw new Error('Demo market configuration missing.');
+    if (enabled && !(Number(rows[0].target_price_kes_per_drn) > 0)) {
+      throw new Error('Initialize the demo market and set its target price first.');
+    }
+    if (enabled) {
+      const [backing] = await conn.execute(
+        `SELECT balance,reserved_balance FROM drn_market_backing_wallets
+          WHERE wallet_type='demo' AND currency='KES' FOR UPDATE`
+      );
+      const [inventory] = await conn.execute(
+        `SELECT balance,reserved_balance FROM drn_market_inventory
+          WHERE wallet_type='demo' FOR UPDATE`
+      );
+      if (!backing.length || !inventory.length ||
+          Number(backing[0].reserved_balance) <= 0 ||
+          Number(inventory[0].balance) <= 0) {
+        throw new Error('Backing and fresh DRN inventory must be initialized first.');
+      }
+    }
+    await conn.execute(
+      `UPDATE drn_market_engine_config SET enabled=?
+        WHERE wallet_type='demo'`,
+      [enabled ? 1 : 0]
+    );
+    await conn.commit();
+    return res.json({ success: true, enabled });
+  } catch (err) {
+    await conn.rollback();
+    return res.status(409).json({ success: false, message: err.message });
+  } finally {
+    conn.release();
+  }
+});
+
+
+router.post('/admin/network/market/configure', requireAdmin, async (req, res) => {
+  const body = req.body || {};
+  const values = {
+    normal: Number(body.normalBandPercent),
+    correction: Number(body.correctionBandPercent),
+    emergency: Number(body.emergencyBandPercent),
+    adjustment: Number(body.maxAdjustmentPercent),
+    sell: Number(body.maxSellPerCycle),
+    burn: Number(body.maxBurnPerCycle),
+    buyKes: Number(body.maxBuybackKesPerCycle),
+    interval: Number(body.intervalMs)
+  };
+
+  if (
+    !Number.isFinite(values.normal) || values.normal < 0.1 || values.normal > 5 ||
+    !Number.isFinite(values.correction) || values.correction <= values.normal ||
+      values.correction > 10 ||
+    !Number.isFinite(values.emergency) || values.emergency <= values.correction ||
+      values.emergency > 50 ||
+    !Number.isFinite(values.adjustment) || values.adjustment <= 0 ||
+      values.adjustment > 1 ||
+    !Number.isFinite(values.sell) || values.sell < 0 ||
+    !Number.isFinite(values.burn) || values.burn < 0 ||
+    !Number.isFinite(values.buyKes) || values.buyKes < 0 ||
+    !Number.isInteger(values.interval) || values.interval < 1000 ||
+      values.interval > 60000
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid market limits. Check bands, cycle limits and interval.'
+    });
+  }
+
+  try {
+    const [result] = await pool.execute(
+      `UPDATE drn_market_engine_config
+          SET normal_band_percent=?,
+              correction_band_percent=?,
+              emergency_band_percent=?,
+              max_adjustment_percent=?,
+              max_sell_per_cycle=?,
+              max_burn_per_cycle=?,
+              max_buyback_kes_per_cycle=?,
+              interval_ms=?
+        WHERE wallet_type='demo' AND enabled=0`,
+      [
+        values.normal, values.correction, values.emergency,
+        values.adjustment, values.sell, values.burn,
+        values.buyKes, values.interval
+      ]
+    );
+
+    if (result.affectedRows !== 1) {
+      throw new Error('Pause the demo engine before changing its configuration.');
+    }
+
+    return res.json({ success: true, message: 'Demo market limits saved.' });
+  } catch (err) {
+    return res.status(409).json({ success: false, message: err.message });
+  }
+});
 
 module.exports = router;

@@ -250,6 +250,23 @@ export function swapNativeToken(walletId, side, amount, idempotencyKey) {
   })
 }
 
+
+export function getBackedDrnInventory(walletType = 'demo') {
+  const params = new URLSearchParams({ wallet_type: walletType })
+  return apiRequest(`/api/wallet/backed-drn?${params.toString()}`)
+}
+
+export function sellBackedDrn(walletId, amount, idempotencyKey) {
+  return apiRequest('/api/wallet/backed-drn/sell', {
+    method: 'POST',
+    body: JSON.stringify({
+      wallet_id: walletId,
+      amount,
+      idempotency_key: idempotencyKey
+    })
+  })
+}
+
 // PEANUT CREDITS
 
 export function getCredits() {
