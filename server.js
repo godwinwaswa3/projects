@@ -64,7 +64,7 @@ const CLIENT_DIST = path.join(__dirname, 'client', 'dist');
 
 app.use(express.static(CLIENT_DIST));
 
-app.get(/^(?!\\/api\\/).*/, (req, res) => {
+app.get(/^(?!\/api\/).*/, (req, res) => {
   res.sendFile(path.join(CLIENT_DIST, 'index.html'));
 });
 
@@ -75,6 +75,15 @@ startCollatzWorker();
 startDrnMarketWorker();
 
 const PORT = Number(process.env.PORT) || 3000;
+
+
+app.use(express.static(path.join(__dirname, 'client', 'dist')));
+app.use((req, res, next) => {
+  if (req.method !== 'GET' || req.path.startsWith('/api/')) return next();
+  res.sendFile(path.join(__dirname, 'client', 'dist', 'index.html'), err => {
+    if (err) next(err);
+  });
+});
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log('======================================');
