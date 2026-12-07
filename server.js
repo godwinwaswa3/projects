@@ -63,6 +63,18 @@ app.get('/health', (req, res) => {
 // ===============================
 const CLIENT_DIST = path.join(__dirname, 'client', 'dist');
 
+app.get('/health/db', async (req, res) => {
+  try {
+    const [rows] = await drissnowDbPool.query(
+      'SELECT DATABASE() AS database_name, VERSION() AS database_version'
+    );
+    res.json({ status: 'ok', database: rows[0] });
+  } catch (error) {
+    console.error('Database health check failed:', error.message);
+    res.status(503).json({ status: 'error', message: 'Database connection failed' });
+  }
+});
+
 app.use(express.static(CLIENT_DIST));
 
 app.get(/^(?!\/api\/).*/, (req, res) => {
@@ -87,17 +99,7 @@ app.use((req, res, next) => {
 });
 
 
-app.get('/health/db', async (req, res) => {
-  try {
-    const [rows] = await drissnowDbPool.query(
-      'SELECT DATABASE() AS database_name, VERSION() AS database_version'
-    );
-    res.json({ status: 'ok', database: rows[0] });
-  } catch (error) {
-    console.error('Database health check failed:', error.message);
-    res.status(503).json({ status: 'error', message: 'Database connection failed' });
-  }
-});
+
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log('======================================');
