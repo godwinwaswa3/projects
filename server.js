@@ -1,6 +1,7 @@
 require('dotenv').config();
 
 const express = require('express');
+const path = require('path');
 const cors = require('cors');
 const helmet = require('helmet');
 
@@ -57,17 +58,28 @@ app.get('/health', (req, res) => {
 });
 
 // ===============================
+// PRODUCTION FRONTEND
+// ===============================
+const CLIENT_DIST = path.join(__dirname, 'client', 'dist');
+
+app.use(express.static(CLIENT_DIST));
+
+app.get(/^(?!\\/api\\/).*/, (req, res) => {
+  res.sendFile(path.join(CLIENT_DIST, 'index.html'));
+});
+
+// ===============================
 // START BACKEND
 // ===============================
 startCollatzWorker();
 startDrnMarketWorker();
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
-app.listen(PORT, '127.0.0.1', () => {
+app.listen(PORT, '0.0.0.0', () => {
   console.log('======================================');
   console.log('DrissNow Backend API');
-  console.log(`Listening: http://127.0.0.1:${PORT}`);
+  console.log(`Listening: http://0.0.0.0:${PORT}`);
   console.log('Auth:     /api/auth');
   console.log('Credits:  /api/credits');
   console.log('Features: /api/features');
